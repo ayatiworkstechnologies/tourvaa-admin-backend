@@ -127,9 +127,10 @@ def serialize_agent(item: Agent, *, mask_bank_details: bool = False):
             # available only to authorised back-office users.
             "swift_code": _mask_bank_identifier(item.invoicing.swift_code) if mask_bank_details else item.invoicing.swift_code,
             "iban": _mask_bank_identifier(item.invoicing.iban) if mask_bank_details else item.invoicing.iban,
+            "bsb_code": _mask_bank_identifier(item.invoicing.bsb_code) if mask_bank_details else item.invoicing.bsb_code,
             "country_id": item.invoicing.country_id,
             "bank_country_id": item.invoicing.bank_country_id,
-            "bank_details_locked": any(getattr(item.invoicing, field, None) for field in ("preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban")),
+            "bank_details_locked": any(getattr(item.invoicing, field, None) for field in ("preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban", "bsb_code")),
             "bank_edit_request_pending": bool(item.invoicing.bank_edit_requested_at),
             "bank_edit_unlocked": bool(item.invoicing.bank_edit_unlocked_at),
             "tax_number": item.invoicing.tax_number,
@@ -415,7 +416,7 @@ def update_agent(db: Session, agent_id: int, data: AgentUpdate, actor: User, req
 
     # country_id is the invoicing/billing country and must remain editable
     # after payment credentials are locked.
-    bank_fields = {"preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban", "bank_country_id"}
+    bank_fields = {"preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban", "bsb_code", "bank_country_id"}
     existing_invoicing = getattr(item, "invoicing", None)
     if actor.id == item.user_id and existing_invoicing and invoicing_data:
         bank_is_locked = any(getattr(existing_invoicing, key, None) for key in bank_fields)
@@ -478,7 +479,7 @@ def update_agent(db: Session, agent_id: int, data: AgentUpdate, actor: User, req
 
 
 def request_agent_bank_edit(db: Session, agent: Agent, actor: User, request: Request | None = None):
-    if not agent.invoicing or not any(getattr(agent.invoicing, key, None) for key in ("account_number", "iban", "swift_code")):
+    if not agent.invoicing or not any(getattr(agent.invoicing, key, None) for key in ("account_number", "iban", "bsb_code", "swift_code")):
         raise HTTPException(status_code=400, detail="Save bank details before requesting an edit")
     if agent.invoicing.bank_edit_unlocked_at:
         return serialize_agent(agent, mask_bank_details=True)

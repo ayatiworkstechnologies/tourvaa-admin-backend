@@ -19,6 +19,7 @@ from app.services.bookings import (
     _is_day_tour,
     _is_booking_fully_paid,
     _price_booking,
+    _resolve_discount,
     _start_supplier_decision,
     _validate_booking_status_transition,
     _validate_customer_travellers,
@@ -30,6 +31,31 @@ from app.services.bookings import (
 )
 from app.services.payments import FINAL_BOOKING_CONFIRMATION_STATUSES, _derive_booking_status, _ensure_payment_access, _status_after_payment_sync
 from app.services.discounts import find_active_discount_stack
+
+
+def test_automatic_tourvaa_discount_uses_discounted_storefront_fare(monkeypatch):
+    from app.services import discounts
+
+    tourvaa_offer = SimpleNamespace(
+        discount_type="percentage",
+        discount_value=Decimal("40"),
+        minimum_booking_amount=Decimal("0"),
+        usage_limit=None,
+        used_count=0,
+    )
+    monkeypatch.setattr(
+        discounts,
+        "find_active_discount_stack",
+        lambda db, tour, lock=False: {"supplier": None, "tourvaa": tourvaa_offer},
+    )
+
+    amount, funded_by = _resolve_discount(
+        object(), None, object(), Decimal("1744.20"),
+        percentage_base=Decimal("1938.00"),
+    )
+
+    assert amount == Decimal("697.68")
+    assert funded_by == "TOURVAA"
 from app.routers.payments_gateway import _ensure_booking_payment_access, _minimum_deposit_amount, _require_captured_amount_matches_pending, _validate_payment_currency, _validate_payment_request, _validate_paypal_payment_currency, _validate_stripe_minimum_charge
 from app.schemas.bookings import BookingCreate, BookingTravellerPayload
 from app.schemas.checkout import CheckoutConfirm

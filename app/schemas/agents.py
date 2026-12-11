@@ -119,6 +119,7 @@ class AgentInvoicingUpdate(BaseModel):
     bank_branch: str | None = Field(default=None, max_length=150)
     swift_code: str | None = Field(default=None, max_length=50)
     iban: str | None = Field(default=None, max_length=100)
+    bsb_code: str | None = Field(default=None, max_length=20)
     country_id: int | None = None
     bank_country_id: int | None = None
     tax_number: str | None = Field(default=None, max_length=100)
@@ -127,7 +128,7 @@ class AgentInvoicingUpdate(BaseModel):
     billing_state: str | None = Field(default=None, max_length=100)
     billing_postal_code: str | None = Field(default=None, max_length=30)
 
-    @field_validator("contact_name", "email", "phone", "preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban", "tax_number", "billing_address", "billing_city", "billing_state", "billing_postal_code")
+    @field_validator("contact_name", "email", "phone", "preferred_payment_method", "account_name", "account_number", "bank_name", "bank_branch", "swift_code", "iban", "bsb_code", "tax_number", "billing_address", "billing_city", "billing_state", "billing_postal_code")
     @classmethod
     def trim_optional_text(cls, value: str | None):
         return value.strip() if isinstance(value, str) else value

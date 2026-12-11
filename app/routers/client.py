@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+from app.models.tours import TourPricing
 
 from app.config import settings
 from app.database import get_db
@@ -164,14 +165,22 @@ def public_tour_pricing(tour_id: int, db: Session = Depends(get_db)):
     # adult_price/child_price, which would leak margin and quote the wrong
     # price to an unauthenticated caller.
     rows = list_pricing(db, tour_id)
+    slabs = {
+        row.id: row
+        for row in db.query(TourPricing).filter(TourPricing.tour_id == tour_id).all()
+    }
+    from app.services.markup import storefront_price
     safe_rows = [
         {
             "id": row.get("id"),
             "tour_id": row.get("tour_id"),
             "passenger_from": row.get("passenger_from"),
             "passenger_to": row.get("passenger_to"),
-            "adult_price": row.get("storefront_adult_price") if row.get("storefront_adult_price") is not None else row.get("adult_price"),
-            "child_price": row.get("storefront_child_price") if row.get("storefront_child_price") is not None else row.get("child_price"),
+            # Recalculate from the supplier base using the shared markup
+            # resolver. Persisted storefront fields can be stale after a
+            # settings change; booking quotes use this same calculation.
+            "adult_price": float(storefront_price(db, slabs[row["id"]], slabs[row["id"]].adult_price)) if row.get("id") in slabs else row.get("adult_price"),
+            "child_price": float(storefront_price(db, slabs[row["id"]], slabs[row["id"]].child_price)) if row.get("id") in slabs else row.get("child_price"),
             "currency": row.get("currency"),
             "status": row.get("status"),
             "created_at": row.get("created_at"),

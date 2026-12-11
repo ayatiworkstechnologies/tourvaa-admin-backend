@@ -75,6 +75,10 @@ class Booking(Base):
     # Defaulted so existing rows (no cost-plus items) net 0.
     cost_plus_supplier_payable = Column(Numeric(12, 2), default=0, nullable=False)
     discount_amount = Column(Numeric(12, 2), default=0, nullable=False)
+    automatic_discount_amount = Column(Numeric(12, 2), default=0, nullable=False)
+    automatic_discount_funded_by = Column(String(20), nullable=True)
+    manual_promo_discount_amount = Column(Numeric(12, 2), default=0, nullable=False)
+    manual_promo_discount_funded_by = Column(String(20), nullable=True)
     promo_code = Column(String(100), nullable=True)
     # Supplier-defined group-size discount actually applied to this booking's
     # base_amount (see TourGroupDiscountTier / services.bookings._price_booking).

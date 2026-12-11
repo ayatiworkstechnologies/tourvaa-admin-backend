@@ -161,7 +161,7 @@ def _active_discount(item: Tour) -> dict | None:
     admin/supplier "Basic tour details" preview, the public storefront, and
     what's actually charged at booking creation always agree."""
     from sqlalchemy.orm import object_session
-    from app.services.discounts import combined_discount_percent, find_active_discount_stack, discount_percent_for_display
+    from app.services.discounts import find_active_discount_stack
     session = object_session(item)
     if session is None:
         return None
@@ -172,18 +172,28 @@ def _active_discount(item: Tour) -> dict | None:
     base_price = float(item.price_start_per_person or 0)
     if base_price <= 0:
         return None
-    supplier_pct = discount_percent_for_display(supplier_row, base_price) if supplier_row else 0
+    if any(row is not None and row.discount_type != "percentage" for row in (supplier_row, tourvaa_row)):
+        return {
+            "has_fixed_discount": True,
+            "discount_percentage": None,
+            "supplier_discount_percentage": None,
+            "tourvaa_discount_percentage": None,
+            "original_price_per_person": None,
+            "discounted_price_per_person": None,
+        }
+    supplier_pct = float(supplier_row.discount_value) if supplier_row else 0
     supplier_price = round(base_price * (1 - supplier_pct / 100), 2)
-    tourvaa_pct = discount_percent_for_display(tourvaa_row, supplier_price) if tourvaa_row else 0
-    pct = combined_discount_percent(supplier_pct, tourvaa_pct)
+    tourvaa_pct = float(tourvaa_row.discount_value) if tourvaa_row else 0
+    pct = min(100.0, max(0.0, supplier_pct + tourvaa_pct))
     if pct <= 0:
         return None
     return {
+        "has_fixed_discount": False,
         "discount_percentage": pct,
         "supplier_discount_percentage": supplier_pct or None,
         "tourvaa_discount_percentage": tourvaa_pct or None,
         "original_price_per_person": supplier_price if tourvaa_pct else base_price,
-        "discounted_price_per_person": round(supplier_price * (1 - tourvaa_pct / 100), 2),
+        "discounted_price_per_person": round(base_price * (1 - pct / 100), 2),
     }
 
 

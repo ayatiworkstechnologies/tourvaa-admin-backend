@@ -61,6 +61,13 @@ def _serialize(s: CheckoutSession) -> dict:
     }
 
 
+def _confirmation_promo_code(body: CheckoutConfirm, session_data: dict) -> str | None:
+    """Honor an explicit removal instead of reviving a code saved earlier."""
+    if "promo_code" in body.model_fields_set:
+        return body.promo_code
+    return session_data.get("promo_code")
+
+
 def list_sessions(db: Session, page: int = 1, limit: int = 20, status: str = "") -> dict:
     from math import ceil
 
@@ -244,7 +251,7 @@ def confirm_session(db: Session, session_key: str, body: CheckoutConfirm, curren
         accommodations=_addons(payload.get("accommodations", [])),
         extensions=_addons(payload.get("extensions", [])),
         notes=body.notes or payload.get("notes"),
-        promo_code=body.promo_code or payload.get("promo_code"),
+        promo_code=_confirmation_promo_code(body, payload),
         booking_source="customer",
         display_currency=body.display_currency,
         payment_type=body.payment_type,

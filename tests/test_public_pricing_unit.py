@@ -4,7 +4,7 @@ supplier's own adult_price/child_price. Guards against a regression where
 the tour page showed 100/95/90 while admin and checkout used 105/99.75/94.50."""
 from types import SimpleNamespace
 
-from app.routers.public import _advertised_discount_percent, _public_bookable_slots, _public_pricing_rows
+from app.routers.public import _active_discount_map, _advertised_discount_percent, _public_bookable_slots, _public_pricing_rows
 from app.services.discounts import combined_discount_percent
 
 
@@ -36,9 +36,7 @@ def test_discount_applies_to_storefront_price():
     assert rows[0]["original_price_per_person"] == 105 and rows[0]["price_per_person"] == 94.5
 
 
-def test_supplier_discount_is_visible_before_tourvaa_discount():
-    # A supplier offer is applied before markup/storefront pricing and the
-    # Tourvaa offer is then applied to that customer price.
+def test_supplier_discount_is_applied_before_tourvaa_discount():
     rows = _public_pricing_rows(
         [_slab(1, 4, 100, 0, 150, 0)],
         [],
@@ -55,16 +53,71 @@ def test_supplier_only_discount_changes_public_rows():
         [_slab(1, 4, 100, 0, 150, 0)],
         [],
         {"supplier_discount_percentage": 10, "tourvaa_discount_percentage": None},
+        discount_percentage=10,
     )
     assert rows[0]["price_per_person"] == 135
 
 
-def test_stacked_discount_badge_uses_the_effective_saving():
+def test_stacked_discount_badge_uses_sequential_saving():
     assert combined_discount_percent(10, 15) == 23.5
 
 
-def test_supplier_discount_is_advertised_to_customers():
-    assert _advertised_discount_percent(10, 15) == 25
+def test_stacked_discount_badge_shows_the_tourvaa_offer():
+    assert _advertised_discount_percent(10, 15) == 15
+    assert _advertised_discount_percent(10, 40) == 40
+
+
+def test_stacked_discount_price_rows_use_sequential_calculation():
+    rows = _public_pricing_rows(
+        [_slab(1, 1, 1140, 0, 1938, 0)],
+        [],
+        {"supplier_discount_percentage": 10, "tourvaa_discount_percentage": 40},
+    )
+
+    assert rows[0]["storefront_original_price_per_person"] == 1938
+    assert rows[0]["supplier_discounted_price_per_person"] == 1744.2
+    assert rows[0]["price_per_person"] == 1046.52
+
+
+def test_public_prices_recalculate_from_base_using_current_markup(monkeypatch):
+    from app.services import markup
+
+    monkeypatch.setattr(markup, "storefront_price", lambda db, slab, amount: amount * 1.7)
+    slab = _slab(1, 2, 100, 80, 54, 45)  # stale stored storefront values
+
+    rows = _public_pricing_rows([slab], [], db=object())
+
+    assert rows[0]["price_per_person"] == 170
+    assert rows[0]["child_price_per_person"] == 136
+
+
+def test_fixed_discount_does_not_fabricate_a_per_person_price_or_percentage():
+    rows = _public_pricing_rows(
+        [_slab(1, 2, 100, 80, 120, 96)],
+        [],
+        {"has_fixed_discount": True},
+    )
+
+    assert rows[0]["price_per_person"] == 120
+    assert rows[0]["child_price_per_person"] == 96
+    assert "discounted_price_per_person" not in rows[0]
+
+
+def test_active_fixed_offer_is_flagged_without_a_percentage_equivalent(monkeypatch):
+    from app.services import discounts
+
+    fixed_offer = SimpleNamespace(discount_type="fixed", discount_value=100, discount_name="Fixed offer")
+    monkeypatch.setattr(
+        discounts,
+        "find_active_discount_stack",
+        lambda db, tour, effective_at=None: {"supplier": fixed_offer, "tourvaa": None},
+    )
+
+    result = _active_discount_map(object(), [SimpleNamespace(id=7, price_start_per_person=500)])
+
+    assert result[7]["has_fixed_discount"] is True
+    assert result[7]["discount_percentage"] is None
+    assert result[7]["discounted_price_per_person"] is None
 
 
 def test_public_departure_slots_use_total_calendar_capacity_not_per_booking_limit():

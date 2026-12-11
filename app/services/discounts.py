@@ -11,13 +11,14 @@ across every tour (discount_scope="all_tours", tour_id left null) - see
 app.models.tours.TourDiscount and the admin-wide creation UI at
 routers.tours' global-discounts endpoints (services.tours.create_global_discount).
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.models.tours import TourDiscount, TourDiscountHistory
 from app.models.users import User
+from app.utils.money import as_aware_utc
 
 
 def _scope_conditions(tour) -> list:
@@ -43,8 +44,8 @@ def _scope_conditions(tour) -> list:
 def _live_window_conditions(now: datetime) -> list:
     """Started, and not past its end date. An end date is picked as a
     calendar day in the admin (stored as that day's 00:00), so a discount
-    "valid till 31 Dec" stays live for all of 31 Dec. Same rule as the
-    promo-code check in services.bookings._resolve_discount."""
+    "valid till 31 Dec" stays live for all of 31 Dec. Manual promo
+    windows are checked against the selected departure instead."""
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     return [
         or_(TourDiscount.start_date.is_(None), TourDiscount.start_date <= now),
@@ -52,11 +53,11 @@ def _live_window_conditions(now: datetime) -> list:
     ]
 
 
-def list_public_offers(session: Session, tour) -> list[dict]:
+def list_public_offers(session: Session, tour, departure_date: date | None = None) -> list[dict]:
     """Live discounts a customer can see for `tour` on the tour page and at
-    checkout: automatic ones (no code) and promo codes the admin has marked
-    "show on website". Private codes are never listed (they still work when
-    typed). Exhausted codes (usage limit reached) are left out."""
+    checkout: automatic ones live at booking time and visible manual codes
+    eligible for the selected departure. Private codes still work when typed.
+    Exhausted codes are left out."""
     if not tour or not tour.id:
         return []
     now = datetime.now(timezone.utc)
@@ -64,7 +65,6 @@ def list_public_offers(session: Session, tour) -> list[dict]:
         session.query(TourDiscount)
         .filter(
             TourDiscount.status == "active",
-            *_live_window_conditions(now),
             or_(*_scope_conditions(tour)),
         )
         .all()
@@ -73,6 +73,17 @@ def list_public_offers(session: Session, tour) -> list[dict]:
     for d in rows:
         requires_code = bool(d.discount_code)
         if requires_code and not d.show_on_website:
+            continue
+        if requires_code:
+            if departure_date is None:
+                continue
+            if d.start_date and departure_date < as_aware_utc(d.start_date).date():
+                continue
+            if d.end_date and departure_date > as_aware_utc(d.end_date).date():
+                continue
+        elif (d.start_date and now < as_aware_utc(d.start_date)) or (
+            d.end_date and as_aware_utc(d.end_date).date() < now.date()
+        ):
             continue
         if d.usage_limit is not None and (d.used_count or 0) >= d.usage_limit:
             continue
@@ -181,11 +192,7 @@ def discount_percent_for_display(row: TourDiscount, base_price: float) -> float:
 
 
 def combined_discount_percent(supplier_pct: float, tourvaa_pct: float) -> float:
-    """Return the effective saving from the two sequential storefront offers.
-
-    A supplier 10% discount followed by a Tourvaa 15% discount saves 23.5%
-    from the original public price, not 15% and not a misleading 25%.
-    """
+    """Return the effective saving from sequential supplier and Tourvaa offers."""
     supplier = min(100.0, max(0.0, float(supplier_pct or 0)))
     tourvaa = min(100.0, max(0.0, float(tourvaa_pct or 0)))
     return round(100 * (1 - (1 - supplier / 100) * (1 - tourvaa / 100)), 2)

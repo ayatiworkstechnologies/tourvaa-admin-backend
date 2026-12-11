@@ -203,26 +203,21 @@ def _ser_overview(o: TourOverview):
     }
 
 
-def _advertised_discount_percent(_supplier_pct: float, tourvaa_pct: float) -> float:
-    """Return the customer-facing offer label percentage.
-
-    Supplier offers reduce the supplier rate before markup and Tourvaa offers
-    reduce the resulting storefront rate.  The label intentionally shows the
-    two advertised components (for example, ``10% + 15%`` is ``25%``), while
-    the price is still calculated sequentially below.
-    """
-    return round(max(0.0, min(100.0, _supplier_pct + tourvaa_pct)), 2)
+def _advertised_discount_percent(supplier_pct: float, tourvaa_pct: float) -> float:
+    """Show the Tourvaa promotion when present, otherwise supplier offer."""
+    pct = tourvaa_pct if tourvaa_pct else supplier_pct
+    return round(max(0.0, min(100.0, float(pct or 0))), 2)
 
 
 def _active_discount_map(db: Session, tours: list[Tour], effective_at: datetime | None = None) -> dict[int, dict]:
-    """Best active discount per tour (tour-specific, or category/country-
-    wide), expressed as a percentage off price_start_per_person (a
-    fixed-amount discount is converted to its percentage-equivalent for the
-    "Save X% today" badge). Shares services.discounts.find_best_discount_row
-    with the admin/supplier preview (services.cms._active_discount) and
-    booking-creation's auto-apply (services.bookings._resolve_discount) so
-    all three always agree."""
-    from app.services.discounts import find_active_discount_stack, discount_percent_for_display
+    """Best active discount stack for public display.
+
+    Fixed-amount discounts depend on the eventual booking subtotal, so the
+    public tour list cannot truthfully turn them into a per-person price or
+    percentage. Those offers are flagged for a generic callout and applied
+    against the actual booking quote.
+    """
+    from app.services.discounts import find_active_discount_stack
     best: dict[int, dict] = {}
     for tour in tours:
         stack = find_active_discount_stack(db, tour, effective_at=effective_at)
@@ -232,21 +227,39 @@ def _active_discount_map(db: Session, tours: list[Tour], effective_at: datetime 
         base_price = float(tour.price_start_per_person or 0)
         if base_price <= 0:
             continue
-        supplier_pct = discount_percent_for_display(supplier_row, base_price) if supplier_row else 0
-        tourvaa_pct = discount_percent_for_display(tourvaa_row, base_price) if tourvaa_row else 0
+        has_fixed_discount = any(
+            row is not None and row.discount_type != "percentage"
+            for row in (supplier_row, tourvaa_row)
+        )
+        supplier_pct = float(supplier_row.discount_value) if supplier_row and supplier_row.discount_type == "percentage" else 0
+        tourvaa_pct = float(tourvaa_row.discount_value) if tourvaa_row and tourvaa_row.discount_type == "percentage" else 0
+        if has_fixed_discount:
+            best[tour.id] = {
+                "has_fixed_discount": True,
+                "discount_percentage": None,
+                "supplier_discount_percentage": None,
+                "tourvaa_discount_percentage": None,
+                "supplier_discount_name": supplier_row.discount_name if supplier_row else None,
+                "tourvaa_discount_name": tourvaa_row.discount_name if tourvaa_row else None,
+                "storefront_original_price_per_person": None,
+                "supplier_discounted_price_per_person": None,
+                "original_price_per_person": None,
+                "discounted_price_per_person": None,
+            }
+            continue
         display_pct = _advertised_discount_percent(supplier_pct, tourvaa_pct)
         if display_pct <= 0:
             continue
         best[tour.id] = {
+            "has_fixed_discount": False,
             "discount_percentage": display_pct,
             "supplier_discount_percentage": supplier_pct or None,
             "tourvaa_discount_percentage": tourvaa_pct or None,
             "supplier_discount_name": supplier_row.discount_name if supplier_row else None,
             "tourvaa_discount_name": tourvaa_row.discount_name if tourvaa_row else None,
-            # A supplier offer is applied before the storefront markup and a
-            # Tourvaa offer afterwards.  ``price_start_per_person`` is the
-            # existing storefront price, so applying the supplier percentage
-            # here preserves that same order for the list/card price.
+            # Supplier savings reduce the original storefront base before
+            # markup (equivalent percentage on storefront); Tourvaa's offer
+            # then applies to that intermediate price.
             "storefront_original_price_per_person": base_price,
             "supplier_discounted_price_per_person": round(base_price * (1 - supplier_pct / 100), 2),
             "original_price_per_person": round(base_price * (1 - supplier_pct / 100), 2),
@@ -288,10 +301,12 @@ def _public_pricing_rows(
         # the same slab markup as checkout. Without this branch the public
         # selector showed the default slab price until the customer reached
         # checkout, even though the admin had set a price for that date.
-        if date_override is not None and db is not None:
+        if db is not None:
             from app.services.markup import storefront_price
-            adult = storefront_price(db, slab, date_override.adult_price)
-            child = storefront_price(db, slab, date_override.child_price)
+            supplier_adult = date_override.adult_price if date_override is not None else slab.adult_price
+            supplier_child = date_override.child_price if date_override is not None else slab.child_price
+            adult = storefront_price(db, slab, supplier_adult)
+            child = storefront_price(db, slab, supplier_child)
         else:
             adult = slab.storefront_adult_price if slab.storefront_adult_price is not None else slab.adult_price
             child = slab.storefront_child_price if slab.storefront_child_price is not None else (slab.child_price or 0)
@@ -328,11 +343,17 @@ def _public_pricing_rows(
                 "currency": base.currency,
             })
 
-    # Supplier-funded offers apply to the supplier rate before markup and
-    # Tourvaa offers apply afterwards.  Price rows expose every stage so the
-    # tour detail can show the same customer price that checkout will quote.
+    # Supplier discount is applied to the marked-up storefront equivalent;
+    # Tourvaa's promotional discount is then applied to that intermediate.
+    if (discount_info or {}).get("has_fixed_discount"):
+        del max_group_size
+        return rows
+
     supplier_pct = float((discount_info or {}).get("supplier_discount_percentage") or 0)
-    tourvaa_pct = float((discount_info or {}).get("tourvaa_discount_percentage") or discount_percentage or 0)
+    if discount_info is not None and "tourvaa_discount_percentage" in discount_info:
+        tourvaa_pct = float(discount_info.get("tourvaa_discount_percentage") or 0)
+    else:
+        tourvaa_pct = float(discount_percentage or 0)
     if supplier_pct or tourvaa_pct:
         for row in rows:
             raw_adult = row["price_per_person"]
@@ -372,6 +393,7 @@ def _public_tour(item: Tour, departures: list[TourCalendar] | None = None, revie
         "price_start_per_person": item.price_start_per_person,
         "currency": item.currency,
         "discount_percentage": discount_info["discount_percentage"] if discount_info else None,
+        "has_fixed_discount": bool(discount_info and discount_info.get("has_fixed_discount")),
         "supplier_discount_percentage": discount_info["supplier_discount_percentage"] if discount_info else None,
         "tourvaa_discount_percentage": discount_info["tourvaa_discount_percentage"] if discount_info else None,
         "supplier_discount_name": discount_info.get("supplier_discount_name") if discount_info else None,
@@ -427,6 +449,7 @@ def public_tours(
     min_price: str = Query(default=""),
     max_price: str = Query(default=""),
     departure_month: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}$"),
+    party_size: int | None = Query(default=None, ge=1, le=99),
     available_only: bool = Query(default=False),
     sort: str = Query(default="newest", pattern="^(newest|price_asc|price_desc|duration_asc)$"),
     page: int = Query(default=1, ge=1),
@@ -536,6 +559,10 @@ def public_tours(
         TourCalendar.available_seats > TourCalendar.booked_seats,
         TourCalendar.tour_date >= datetime.now(timezone.utc),
     )
+    if party_size is not None:
+        calendar_query = calendar_query.filter(
+            TourCalendar.available_seats - TourCalendar.booked_seats >= party_size
+        )
     if departure_month:
         month_start = datetime.strptime(f"{departure_month}-01", "%Y-%m-%d").replace(tzinfo=timezone.utc)
         next_month = datetime(month_start.year + (month_start.month == 12), (month_start.month % 12) + 1, 1, tzinfo=timezone.utc)
@@ -566,7 +593,17 @@ def public_tours(
             TourCalendar.status == "available",
             TourCalendar.available_seats > TourCalendar.booked_seats,
             TourCalendar.tour_date >= datetime.now(timezone.utc),
-        ).order_by(TourCalendar.tour_date.asc()).all()
+        )
+        if party_size is not None:
+            upcoming = upcoming.filter(
+                TourCalendar.available_seats - TourCalendar.booked_seats >= party_size
+            )
+        if departure_month:
+            upcoming = upcoming.filter(
+                TourCalendar.tour_date >= month_start,
+                TourCalendar.tour_date < next_month,
+            )
+        upcoming = upcoming.order_by(TourCalendar.tour_date.asc()).all()
         for departure in upcoming:
             # Listing-card dates must match the same advance-booking rule
             # enforced when the reservation is created. Otherwise country and
@@ -574,7 +611,8 @@ def public_tours(
             earliest_bookable = date.today() + timedelta(days=advance_days_by_tour.get(departure.tour_id, 0))
             if departure.tour_date and departure.tour_date.date() < earliest_bookable:
                 continue
-            if len(departure_map[departure.tour_id]) < 3:
+            # One extra date tells a month-filtered card whether +More is needed.
+            if len(departure_map[departure.tour_id]) < (4 if departure_month else 3):
                 departure_map[departure.tour_id].append(departure)
     review_stats = get_review_stats(db, tour_ids)
     overview_map = {o.tour_id: o for o in db.query(TourOverview).filter(TourOverview.tour_id.in_(tour_ids))} if tour_ids else {}
@@ -599,6 +637,7 @@ def public_tours(
             "min_price": min_price,
             "max_price": max_price,
             "departure_month": departure_month,
+            "party_size": party_size,
             "available_only": available_only,
             "sort": sort,
         },
@@ -876,11 +915,15 @@ def public_tour_detail(tour_id: str, travel_date: str = Query(default=""), db: S
     activities = db.query(TourOptionalActivity).filter(TourOptionalActivity.tour_id == tour_id, TourOptionalActivity.status == "active").all()
     accommodations = db.query(TourAccommodationExtra).filter(TourAccommodationExtra.tour_id == tour_id, TourAccommodationExtra.status == "active").all()
     extensions = db.query(TourExtension).filter(TourExtension.tour_id == tour_id, TourExtension.status == "active").all()
-    # Live offers for this tour (tour-specific, category/country and
-    # site-wide): automatic discounts plus promo codes marked "show on
-    # website". Same scope/date rules as checkout (services.discounts).
+    # Automatic offers use booking time; visible manual codes use only an
+    # actual calendar departure matching the selected day.
     from app.services.discounts import list_public_offers
-    discounts = list_public_offers(db, tour)
+    offer_departure_day = next(
+        (row.tour_date_day or row.tour_date.date() for row in calendar
+         if effective_at and (row.tour_date_day or row.tour_date.date()) == effective_at.date()),
+        None,
+    )
+    discounts = list_public_offers(db, tour, departure_date=offer_departure_day)
     from app.models.tours import TourAvailabilityConfig
     availability_config = db.query(TourAvailabilityConfig).filter(TourAvailabilityConfig.tour_id == tour_id).first()
     similar_links = db.query(TourSimilar).filter(TourSimilar.tour_id == tour_id).all()
@@ -999,6 +1042,7 @@ def public_tour_detail(tour_id: str, travel_date: str = Query(default=""), db: S
             "agent_no_deposit_buffer_weeks": availability_config.agent_no_deposit_buffer_weeks if availability_config else 4,
             "availability_end_date": str(availability_config.availability_end_date.date()) if availability_config and availability_config.availability_end_date else None,
             "similar_tours": similar_tours,
+            "cancellation_policy_source": "tour" if tour_refund_rules else "global" if refund_rules else "none",
             "cancellation_policy": [
                 {
                     "days_before_min": r.days_before_tour_min,
@@ -1055,8 +1099,14 @@ def public_subcategories(db: Session = Depends(get_db), category: str = Query(de
 
 
 @router.get("/countries")
-def public_countries(db: Session = Depends(get_db)):
-    countries = db.query(Country).filter(Country.status == "active").order_by(Country.country_name.asc()).all()
+def public_countries(
+    include_inactive: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
+    countries_query = db.query(Country)
+    if not include_inactive:
+        countries_query = countries_query.filter(Country.status == "active")
+    countries = countries_query.order_by(Country.country_name.asc()).all()
     counts = dict(
         db.query(Tour.country_id, func.count(Tour.id))
         .filter(Tour.status == "published")

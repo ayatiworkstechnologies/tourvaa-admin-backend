@@ -111,6 +111,7 @@ class AgentInvoicing(Base):
     bank_branch = Column(String(150), default="", nullable=False)
     swift_code = Column(String(50), default="", nullable=False)
     iban = Column(String(100), default="", nullable=False)
+    bsb_code = Column(String(20), default="", nullable=False)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True)
     bank_country_id = Column(Integer, ForeignKey("countries.id"), nullable=True)
     tax_number = Column(String(100), default="", nullable=False)

@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from math import ceil
 from typing import Optional
@@ -43,7 +43,7 @@ from app.models.customers import Customer
 from app.models.agents import Agent
 from app.models.suppliers import Supplier
 from app.models.supplier_ledger import SupplierLedger, SupplierPayout, SupplierPayoutItem
-from app.models.tours import TourAccommodationExtra, TourCalendar, TourDatePrice, TourDiscount, TourExtension, TourGroupDiscountTier, TourOptionalActivity, TourPricing, TourUnavailableDate
+from app.models.tours import TourAccommodationExtra, TourCalendar, TourDatePrice, TourDiscount, TourDiscountRedemption, TourExtension, TourGroupDiscountTier, TourOptionalActivity, TourPricing, TourUnavailableDate
 from app.models.users import User
 
 logger = logging.getLogger(__name__)
@@ -512,6 +512,16 @@ def _supplier_discount_share(amount, funded_by) -> Decimal:
     return amount
 
 
+def _customer_id_for_user(db: Session, actor) -> int | None:
+    """Resolve promo eligibility from the authenticated server-side user."""
+    if not actor or not getattr(actor, "id", None):
+        return None
+    from app.models.customers import Customer
+
+    customer = db.query(Customer.id).filter(Customer.user_id == actor.id).first()
+    return int(customer[0]) if customer else None
+
+
 def compute_booking_financial_split(
     *,
     base_amount,
@@ -519,6 +529,10 @@ def compute_booking_financial_split(
     group_discount_funded_by=None,
     promo_discount_amount=0,
     promo_discount_funded_by=None,
+    automatic_discount_amount=None,
+    automatic_discount_funded_by=None,
+    manual_promo_discount_amount=None,
+    manual_promo_discount_funded_by=None,
     addon_total=0,
     non_commissionable_addon_amount=0,
     cost_plus_customer_amount=0,
@@ -553,7 +567,24 @@ def compute_booking_financial_split(
     base_amount = money(base_amount or 0)
     supplier_base = money(supplier_base_amount) if supplier_base_amount is not None else base_amount
     group = money(group_discount_amount or 0)
-    promo = money(promo_discount_amount or 0)
+    if (
+        automatic_discount_amount is None and manual_promo_discount_amount is None
+    ) or (
+        money(automatic_discount_amount or 0) == 0
+        and money(manual_promo_discount_amount or 0) == 0
+        and money(promo_discount_amount or 0) > 0
+    ):
+        # Backward compatibility for bookings created before discount
+        # components were snapshotted separately.
+        automatic = money(0)
+        manual = money(promo_discount_amount or 0)
+        automatic_funder = None
+        manual_funder = promo_discount_funded_by
+    else:
+        automatic = money(automatic_discount_amount or 0)
+        manual = money(manual_promo_discount_amount or 0)
+        automatic_funder = automatic_discount_funded_by
+        manual_funder = manual_promo_discount_funded_by
     addons = money(addon_total or 0)
     non_comm = money(non_commissionable_addon_amount or 0)
     cp_customer = money(cost_plus_customer_amount or 0)
@@ -563,9 +594,12 @@ def compute_booking_financial_split(
     markup_amount = max(money(0), base_amount - supplier_base)
     supplier_ratio = (supplier_base / base_amount) if base_amount > 0 and markup_amount > 0 else Decimal("1")
     group_supplier = _supplier_discount_share(money(group * supplier_ratio), group_discount_funded_by)
-    promo_supplier = _supplier_discount_share(money(promo * supplier_ratio), promo_discount_funded_by)
+    promo_supplier = money(
+        _supplier_discount_share(money(automatic * supplier_ratio), automatic_funder)
+        + _supplier_discount_share(money(manual * supplier_ratio), manual_funder)
+    )
     supplier_discount_share = money(group_supplier + promo_supplier)
-    tourvaa_discount_share = money((group - group_supplier) + (promo - promo_supplier))
+    tourvaa_discount_share = money((group - group_supplier) + (automatic + manual - promo_supplier))
 
     commissionable_addons = max(money(0), addons - non_comm - cp_customer)
     commission_base = max(money(0), supplier_base - supplier_discount_share + commissionable_addons)
@@ -597,6 +631,10 @@ def _booking_financial_split(booking: Booking, commission_percentage) -> dict:
         group_discount_funded_by=booking.group_discount_funded_by,
         promo_discount_amount=booking.discount_amount,
         promo_discount_funded_by=booking.promo_discount_funded_by,
+        automatic_discount_amount=getattr(booking, "automatic_discount_amount", None),
+        automatic_discount_funded_by=getattr(booking, "automatic_discount_funded_by", None),
+        manual_promo_discount_amount=getattr(booking, "manual_promo_discount_amount", None),
+        manual_promo_discount_funded_by=getattr(booking, "manual_promo_discount_funded_by", None),
         addon_total=addon_total,
         non_commissionable_addon_amount=booking.non_commissionable_addon_amount,
         cost_plus_customer_amount=booking.cost_plus_customer_amount,
@@ -992,6 +1030,10 @@ def serialize_booking(db: Session, booking: Booking, detail: bool = False, inclu
         "group_discount_amount": money_str(booking.group_discount_amount),
         "group_discount_funded_by": booking.group_discount_funded_by,
         "discount_amount": money_str(booking.discount_amount),
+        "automatic_discount_amount": money_str(getattr(booking, "automatic_discount_amount", 0) or 0),
+        "automatic_discount_funded_by": getattr(booking, "automatic_discount_funded_by", None),
+        "manual_promo_discount_amount": money_str(getattr(booking, "manual_promo_discount_amount", 0) or 0),
+        "manual_promo_discount_funded_by": getattr(booking, "manual_promo_discount_funded_by", None),
         "promo_discount_funded_by": booking.promo_discount_funded_by,
         "tax_amount": money_str(booking.tax_amount),
         "surcharge_amount": money_str(booking.surcharge_amount),
@@ -1500,86 +1542,115 @@ def _validate_supplier_lifecycle_transition(booking: Booking, target_status: str
     return True
 
 
-def _resolve_discount(db: Session, promo_code: str | None, tour, subtotal, consume: bool = False, travel_date=None, redemption_rows: list | None = None):
-    """Look up and validate a promo code against tour_discounts. Raises 400 if the
-    code doesn't exist or doesn't apply. When no code is supplied, auto-applies
-    the same best-active discount the storefront/booking-flow already
-    highlighted for this tour (services.discounts.find_best_discount_row) --
-    so the discounted price a customer/agent sees is always what they're
-    actually charged, with no separate promo code required.
+def _resolve_discount_components(
+    db: Session,
+    promo_code: str | None,
+    tour,
+    subtotal,
+    *,
+    departure_date: date | None = None,
+    customer_id: int | None = None,
+    consume: bool = False,
+    redemption_rows: list | None = None,
+    existing_booking_id: int | None = None,
+) -> dict:
+    """Apply eligible automatic Tourvaa savings, then one manual promo code."""
+    from app.services.discounts import discount_amount_for, find_active_discount_stack
 
-    Returns (amount, funded_by) where funded_by is the resolved TourDiscount
-    row's funded_by ("SUPPLIER"/"TOURVAA"/"SHARED"), or None when no discount
-    applied at all. Snapshotted onto the booking (Booking.promo_discount_funded_by)
-    and read by compute_booking_supplier_financials, which decides whether the
-    supplier's payout absorbs this discount (SUPPLIER, the default -- and the
-    amount is already baked into gross_amount via booking.final_amount by the
-    time that function runs), is paid as if it never happened (TOURVAA), or
-    splits it 50/50 (SHARED)."""
-    if not promo_code or not promo_code.strip():
-        if not tour:
-            return money(0), None
-        from app.services.discounts import find_active_discount_stack, discount_amount_for
-        # Supplier discounts have already reduced the supplier units before
-        # markup in _price_booking. Only Tourvaa's own discount belongs here,
-        # after markup, against the publishable/storefront subtotal.
-        # Discount validity is assessed when the reservation is made. The
-        # travel date remains relevant to availability and date pricing, but
-        # never makes a live promotion expire for a future departure.
-        row = find_active_discount_stack(db, tour, lock=consume)["tourvaa"]
-        if not row or money(subtotal) < money(row.minimum_booking_amount or 0):
-            return money(0), None
-        if row.usage_limit is not None and (row.used_count or 0) >= row.usage_limit:
-            return money(0), None
-        amount = min(money(discount_amount_for(row, float(subtotal))), money(subtotal))
-        if amount <= 0:
-            return money(0), None
+    remaining = money(subtotal)
+    automatic_amount = money(0)
+    automatic_funder = None
+    manual_amount = money(0)
+    manual_funder = None
+
+    if tour:
+        automatic = find_active_discount_stack(db, tour, lock=consume)["tourvaa"]
+        if automatic and remaining >= money(automatic.minimum_booking_amount or 0):
+            if automatic.usage_limit is None or (automatic.used_count or 0) < automatic.usage_limit:
+                automatic_amount = min(money(discount_amount_for(automatic, float(remaining))), remaining)
+                if automatic_amount > 0:
+                    remaining = money(remaining - automatic_amount)
+                    automatic_funder = "TOURVAA"
+                    if consume:
+                        automatic.used_count = (automatic.used_count or 0) + 1
+                    if redemption_rows is not None:
+                        redemption_rows.append((automatic, automatic_amount, None))
+
+    if promo_code and promo_code.strip():
+        code = promo_code.strip().upper()
+        query = db.query(TourDiscount).filter(
+            func.upper(TourDiscount.discount_code) == code,
+            TourDiscount.status == "active",
+        )
         if consume:
-            row.used_count = (row.used_count or 0) + 1
+            query = query.with_for_update()
+        discount = query.first()
+        if not discount:
+            raise HTTPException(status_code=400, detail="Invalid or inactive promo code")
+
+        # Manual promo windows describe eligible tour departure days. The
+        # calendar day comes from a verified TourCalendar row, never the
+        # customer's unverified date string. Both boundary days are included.
+        if departure_date is None:
+            raise HTTPException(status_code=400, detail="Select an available tour departure date before applying a promo code")
+        if discount.start_date and departure_date < as_aware_utc(discount.start_date).date():
+            raise HTTPException(status_code=400, detail="Promo code is not valid for this departure date yet")
+        if discount.end_date and departure_date > as_aware_utc(discount.end_date).date():
+            raise HTTPException(status_code=400, detail="Promo code has expired for this departure date")
+        if discount.assigned_customer_id is not None:
+            if customer_id is None or int(discount.assigned_customer_id) != int(customer_id):
+                raise HTTPException(status_code=400, detail="This promo code is not assigned to this customer account")
+            redeemed = db.query(TourDiscountRedemption.id).join(
+                Booking, TourDiscountRedemption.booking_id == Booking.id,
+            ).filter(
+                TourDiscountRedemption.discount_id == discount.id,
+                or_(TourDiscountRedemption.customer_id == customer_id, Booking.customer_id == customer_id),
+            )
+            if existing_booking_id:
+                redeemed = redeemed.filter(TourDiscountRedemption.booking_id != existing_booking_id)
+            if redeemed.first():
+                raise HTTPException(status_code=400, detail="This customer promo code has already been redeemed")
+        if discount.usage_limit is not None and (discount.used_count or 0) >= discount.usage_limit:
+            raise HTTPException(status_code=400, detail="Promo code usage limit has been reached")
+        if money(subtotal) < money(discount.minimum_booking_amount or 0):
+            raise HTTPException(status_code=400, detail=f"Promo code requires a minimum booking amount of {discount.minimum_booking_amount}")
+        if discount.discount_scope == "tour" and (not tour or discount.tour_id != tour.id):
+            raise HTTPException(status_code=400, detail="Promo code is not valid for this tour")
+        if discount.discount_scope == "category" and (not tour or discount.category_id != tour.category_id):
+            raise HTTPException(status_code=400, detail="Promo code is not valid for this tour category")
+        if discount.discount_scope == "country" and (not tour or discount.country_id != tour.country_id):
+            raise HTTPException(status_code=400, detail="Promo code is not valid for this country")
+
+        manual_amount = min(money(discount_amount_for(discount, float(remaining))), remaining)
+        if manual_amount <= 0:
+            raise HTTPException(status_code=400, detail="Promo code does not apply to this booking amount")
+        manual_funder = (discount.funded_by or "SUPPLIER").upper()
+        if consume:
+            discount.used_count = (discount.used_count or 0) + 1
         if redemption_rows is not None:
-            redemption_rows.append((row, money(amount)))
-        return money(amount), "TOURVAA"
-    code = promo_code.strip().upper()
-    discount_query = db.query(TourDiscount).filter(func.upper(TourDiscount.discount_code) == code, TourDiscount.status == "active")
-    if consume:
-        # Row-locked so two concurrent bookings against the same promo code
-        # can't both pass the usage_limit check below and both increment
-        # used_count past it.
-        discount_query = discount_query.with_for_update()
-    discount = discount_query.first()
-    if not discount:
-        raise HTTPException(status_code=400, detail="Invalid or inactive promo code")
-    # MySQL returns these DateTime columns naive (stored as UTC) -- normalize
-    # before comparing against the aware utcnow(), or this raises TypeError
-    # (a 500 at checkout for every dated promo code). End dates are picked as
-    # a calendar day in the admin, so a code "valid till 31 Dec" works all
-    # of 31 Dec -- same rule as discounts.find_best_discount_row.
-    now = utcnow()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if discount.start_date and now < as_aware_utc(discount.start_date):
-        raise HTTPException(status_code=400, detail="Promo code is not yet active")
-    if discount.end_date and as_aware_utc(discount.end_date) < today_start:
-        raise HTTPException(status_code=400, detail="Promo code has expired")
-    if discount.usage_limit is not None and (discount.used_count or 0) >= discount.usage_limit:
-        raise HTTPException(status_code=400, detail="Promo code usage limit has been reached")
-    if money(subtotal) < money(discount.minimum_booking_amount or 0):
-        raise HTTPException(status_code=400, detail=f"Promo code requires a minimum booking amount of {discount.minimum_booking_amount}")
-    if discount.discount_scope == "tour" and (not tour or discount.tour_id != tour.id):
-        raise HTTPException(status_code=400, detail="Promo code is not valid for this tour")
-    if discount.discount_scope == "category" and (not tour or discount.category_id != tour.category_id):
-        raise HTTPException(status_code=400, detail="Promo code is not valid for this tour category")
-    if discount.discount_scope == "country" and (not tour or discount.country_id != tour.country_id):
-        raise HTTPException(status_code=400, detail="Promo code is not valid for this country")
-    if discount.discount_type == "percentage":
-        amount = money(subtotal) * money(discount.discount_value) / money(100)
-    else:
-        amount = money(discount.discount_value)
-    amount = min(money(amount), money(subtotal))
-    if consume:
-        discount.used_count = (discount.used_count or 0) + 1
-    if redemption_rows is not None:
-        redemption_rows.append((discount, money(amount)))
-    return money(amount), (discount.funded_by or "SUPPLIER")
+            redemption_rows.append((discount, manual_amount, customer_id if discount.assigned_customer_id is not None else None))
+
+    return {
+        "automatic_amount": money(automatic_amount),
+        "automatic_funded_by": automatic_funder,
+        "manual_amount": money(manual_amount),
+        "manual_funded_by": manual_funder,
+        "total_amount": money(automatic_amount + manual_amount),
+        "compat_funded_by": manual_funder or automatic_funder,
+    }
+
+
+def _resolve_discount(db: Session, promo_code: str | None, tour, subtotal, consume: bool = False, redemption_rows: list | None = None, percentage_base=None):
+    """Compatibility wrapper used by existing internal callers/tests."""
+    result = _resolve_discount_components(
+        db,
+        promo_code,
+        tour,
+        subtotal,
+        consume=consume,
+        redemption_rows=redemption_rows,
+    )
+    return result["total_amount"], result["compat_funded_by"]
 
 
 def resolve_effective_commission_percentage(db: Session, *, tour=None, supplier=None, slab=None):
@@ -1735,7 +1806,7 @@ def _is_day_tour(tour: Tour | None) -> bool:
     return getattr(tour, "number_of_days", None) == 1
 
 
-def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False, consume_discount: bool = False, pricing_details: dict | None = None):
+def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False, consume_discount: bool = False, pricing_details: dict | None = None, promo_customer_id: int | None = None, existing_booking_id: int | None = None):
     """Price a booking. When pricing_details (a dict) is passed it is filled
     with the resolved price source, unit prices and group-discount base so
     the caller can store them in the booking's financial snapshot."""
@@ -1753,6 +1824,17 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
         if lock_calendar:
             calendar_query = calendar_query.with_for_update()
         calendar = calendar_query.first()
+    elif data.promo_code and data.tour_id and (data.tour_date or data.tour_start_date):
+        # Older callers send a departure day without a calendar ID. Resolve
+        # that day to an actual tour departure before testing a manual promo.
+        requested_day = _parse_dt(data.tour_date or data.tour_start_date).date()
+        calendar_query = db.query(TourCalendar).filter(
+            TourCalendar.tour_id == data.tour_id,
+            TourCalendar.tour_date_day == requested_day,
+        )
+        if lock_calendar:
+            calendar_query = calendar_query.with_for_update()
+        calendar = calendar_query.first()
     if data.tour_id and not tour:
         raise HTTPException(status_code=404, detail="Tour not found")
     if tour and tour.status != "published":
@@ -1760,6 +1842,11 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
     if calendar:
         if calendar.tour_id != data.tour_id:
             raise HTTPException(status_code=400, detail="Calendar date does not belong to tour")
+        if data.promo_code and (data.tour_date or data.tour_start_date):
+            requested_day = _parse_dt(data.tour_date or data.tour_start_date).date()
+            calendar_day = calendar.tour_date_day or calendar.tour_date.date()
+            if requested_day != calendar_day:
+                raise HTTPException(status_code=400, detail="Selected departure date does not match the tour calendar")
         if calendar.status not in {"available", "active"}:
             raise HTTPException(status_code=400, detail="Selected tour date is not available")
         effective_capacity = _bookable_calendar_capacity(tour, calendar)
@@ -1823,6 +1910,7 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
         price_source = "DATE_OVERRIDE"
     supplier_adult_original_unit = supplier_adult_unit
     supplier_child_original_unit = supplier_child_unit
+    supplier_discount_percentage_applied = 0.0
     if slab and tour:
         from app.services.discounts import find_active_discount_stack, discount_amount_for
         supplier_discount = find_active_discount_stack(db, tour, lock=consume_discount)["supplier"]
@@ -1836,6 +1924,8 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
                 supplier_factor = (raw_supplier_total - supplier_discount_amount) / raw_supplier_total
                 supplier_adult_unit = money(supplier_adult_unit * supplier_factor)
                 supplier_child_unit = money(supplier_child_unit * supplier_factor)
+                if supplier_discount.discount_type == "percentage":
+                    supplier_discount_percentage_applied = float(supplier_discount.discount_value or 0)
                 if consume_discount:
                     supplier_discount.used_count = (supplier_discount.used_count or 0) + 1
     adult_unit = storefront_price(db, slab, supplier_adult_unit) if slab else apply_markup(supplier_adult_unit, markup_percentage)
@@ -1997,17 +2087,26 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
     # tour offer or be discounted by it.
     discounted_tour_amount = money(base_amount - group_discount_amount)
     addon_total = money(activity_total + accommodation_total + extension_total)
-    discount_redemptions: list[tuple[TourDiscount, object]] = []
-    discount, promo_discount_funded_by = _resolve_discount(
+    discount_redemptions: list[tuple[TourDiscount, object, int | None]] = []
+    discount_components = _resolve_discount_components(
         db,
         data.promo_code,
         tour,
         discounted_tour_amount,
+        departure_date=(calendar.tour_date_day or calendar.tour_date.date()) if calendar else None,
+        customer_id=promo_customer_id,
         consume=consume_discount,
         redemption_rows=discount_redemptions,
+        existing_booking_id=existing_booking_id,
     )
+    discount = discount_components["total_amount"]
+    promo_discount_funded_by = discount_components["compat_funded_by"]
     if pricing_details is not None:
         pricing_details["discount_redemptions"] = discount_redemptions
+        pricing_details["automatic_discount_amount"] = discount_components["automatic_amount"]
+        pricing_details["automatic_discount_funded_by"] = discount_components["automatic_funded_by"]
+        pricing_details["manual_promo_discount_amount"] = discount_components["manual_amount"]
+        pricing_details["manual_promo_discount_funded_by"] = discount_components["manual_funded_by"]
     # Tax remains payable on the full selected order, after the tour-only
     # discount; service_fee is a flat per-booking amount.
     taxable_amount = money(discounted_tour_amount - discount + addon_total)
@@ -2027,9 +2126,10 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
     return tour, calendar, adults, children, total_travellers, currency, base_amount, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activity_rows, accommodation_rows, extension_rows, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total
 
 
-def calculate_booking_price(db: Session, data: BookingCreate) -> dict:
+def calculate_booking_price(db: Session, data: BookingCreate, actor: User | None = None) -> dict:
     pricing_details: dict = {}
-    tour, calendar, adults, children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodations, extensions, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, data, pricing_details=pricing_details)
+    promo_customer_id = _customer_id_for_user(db, actor) if data.booking_source == "customer" else None
+    tour, calendar, adults, children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodations, extensions, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, data, pricing_details=pricing_details, promo_customer_id=promo_customer_id)
     # Agents are commission-only by default (see AgentLedger /
     # compute_booking_supplier_financials) -- markup only applies if an
     # admin has explicitly opted in via the allow_agent_markup setting (off
@@ -2054,6 +2154,10 @@ def calculate_booking_price(db: Session, data: BookingCreate) -> dict:
         ),
         "group_discount_funded_by": group_discount_funded_by,
         "discount_amount": money_str(discount),
+        "automatic_discount_amount": money_str(pricing_details.get("automatic_discount_amount", 0)),
+        "automatic_discount_funded_by": pricing_details.get("automatic_discount_funded_by"),
+        "manual_promo_discount_amount": money_str(pricing_details.get("manual_promo_discount_amount", 0)),
+        "manual_promo_discount_funded_by": pricing_details.get("manual_promo_discount_funded_by"),
         "promo_discount_funded_by": promo_discount_funded_by,
         "tax_amount": money_str(tax),
         "surcharge_amount": money_str(surcharge),
@@ -2424,7 +2528,8 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
             logger.warning("Affiliate attribution lookup failed for booking creation", exc_info=True)
 
     pricing_details: dict = {}
-    tour, calendar, adults, children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodations, extensions, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, data, lock_calendar=True, consume_discount=True, pricing_details=pricing_details)
+    promo_customer_id = _customer_id_for_user(db, actor) if data.booking_source == "customer" else None
+    tour, calendar, adults, children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodations, extensions, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, data, lock_calendar=True, consume_discount=True, pricing_details=pricing_details, promo_customer_id=promo_customer_id)
     if tour:
         # calendar is only set when the caller passed tour_calendar_id - fall
         # back to the raw tour_date string (checkout/admin bookings that
@@ -2471,7 +2576,7 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
         customer_id=data.customer_id, tour_id=data.tour_id, tour_calendar_id=data.tour_calendar_id, supplier_id=supplier_id, agent_id=data.agent_id, affiliate_id=resolved_affiliate_id, affiliate_ref_code=resolved_affiliate_ref_code, affiliate_attribution_id=resolved_attribution.id if resolved_attribution else None, created_by=actor.id if actor else None, booked_by_user_id=actor.id if actor else None, booking_source=data.booking_source, country_id=data.country_id or (tour.country_id if tour else None), city_id=data.city_id or (tour.city_id if tour else None),
         tour_name=(data.tour_name or (tour.title if tour else "")).strip(), tour_date=(data.tour_date or (calendar.tour_date.date().isoformat() if calendar and calendar.tour_date else "")).strip(), country=(data.country or (country.country_name if country else "")).strip(), supplier_name=(data.supplier_name or (supplier.supplier_name if supplier else "")).strip(), tour_start_date=_parse_dt(data.tour_start_date) or (calendar.tour_date if calendar else None), tour_end_date=_parse_dt(data.tour_end_date),
         no_of_adults=adults, no_of_children=children, no_of_infants=data.no_of_infants, no_of_rooms=data.no_of_rooms, adults_count=adults, children_count=children, total_travellers=total_travellers, currency=currency,
-        total_cost=customer_selling_price, base_amount=base, optional_activity_amount=activity_total, accommodation_amount=accommodation_total, extension_amount=extension_total, non_commissionable_addon_amount=non_commissionable_addon_total, cost_plus_customer_amount=cost_plus_customer_total, cost_plus_supplier_payable=cost_plus_supplier_total, group_discount_tier_id=group_tier.id if group_tier else None, group_discount_amount=group_discount_amount, group_discount_funded_by=group_discount_funded_by, discount_amount=discount, promo_code=data.promo_code, promo_discount_funded_by=promo_discount_funded_by, tax_amount=tax, surcharge_amount=surcharge, service_fee_amount=service_fee, gateway_fee_amount=gateway_fee, final_amount=customer_selling_price, agent_net_price=agent_net_price, agent_markup=agent_markup, customer_selling_price=customer_selling_price, amount_paid=money(0), amount_pending=customer_selling_price,
+        total_cost=customer_selling_price, base_amount=base, optional_activity_amount=activity_total, accommodation_amount=accommodation_total, extension_amount=extension_total, non_commissionable_addon_amount=non_commissionable_addon_total, cost_plus_customer_amount=cost_plus_customer_total, cost_plus_supplier_payable=cost_plus_supplier_total, group_discount_tier_id=group_tier.id if group_tier else None, group_discount_amount=group_discount_amount, group_discount_funded_by=group_discount_funded_by, discount_amount=discount, automatic_discount_amount=pricing_details.get("automatic_discount_amount", 0), automatic_discount_funded_by=pricing_details.get("automatic_discount_funded_by"), manual_promo_discount_amount=pricing_details.get("manual_promo_discount_amount", 0), manual_promo_discount_funded_by=pricing_details.get("manual_promo_discount_funded_by"), promo_code=data.promo_code, promo_discount_funded_by=promo_discount_funded_by, tax_amount=tax, surcharge_amount=surcharge, service_fee_amount=service_fee, gateway_fee_amount=gateway_fee, final_amount=customer_selling_price, agent_net_price=agent_net_price, agent_markup=agent_markup, customer_selling_price=customer_selling_price, amount_paid=money(0), amount_pending=customer_selling_price,
         booking_status=booking_status, supplier_acceptance_status="pending" if supplier_id else "not_assigned", payment_status=payment_status, payment_type=data.payment_type, agent_payment_method=data.agent_payment_method if data.booking_source == "agent" else None, agent_reference=data.agent_reference if data.booking_source == "agent" else None, notes=data.notes, customer_notes=data.customer_notes, admin_notes=data.admin_notes,
         # Pricing/currency snapshot. Supplier pricing starts in the source
         # currency; customer checkout below may replace booking.currency with
@@ -2498,10 +2603,11 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
     if pricing_details.get("discount_redemptions"):
         from app.models.tours import TourDiscountRedemption
 
-        for discount_row, discount_amount in pricing_details["discount_redemptions"]:
+        for discount_row, discount_amount, redemption_customer_id in pricing_details["discount_redemptions"]:
             db.add(TourDiscountRedemption(
                 discount_id=discount_row.id,
                 booking_id=booking.id,
+                customer_id=redemption_customer_id,
                 discount_amount=discount_amount,
                 currency=currency or "USD",
             ))
@@ -2693,7 +2799,7 @@ def _recalculate_booking_price(db: Session, booking: Booking, data: BookingUpdat
             calendar_row.booked_seats = max(0, (calendar_row.booked_seats or 0) - old_seat_travellers)
 
     pricing_details: dict = {}
-    tour, calendar, new_adults, new_children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodation_rows, extension_rows, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, booking_create, lock_calendar=False, consume_discount=False, pricing_details=pricing_details)
+    tour, calendar, new_adults, new_children, total_travellers, currency, base, activity_total, accommodation_total, extension_total, discount, tax, surcharge, final, activities, accommodation_rows, extension_rows, slab, group_tier, group_discount_amount, group_discount_funded_by, promo_discount_funded_by, service_fee, gateway_fee, non_commissionable_addon_total, cost_plus_customer_total, cost_plus_supplier_total = _price_booking(db, booking_create, lock_calendar=False, consume_discount=False, pricing_details=pricing_details, promo_customer_id=booking.customer_id, existing_booking_id=booking.id)
 
     if calendar_row:
         calendar_row.booked_seats = (calendar_row.booked_seats or 0) + new_adults + new_children
@@ -2723,6 +2829,10 @@ def _recalculate_booking_price(db: Session, booking: Booking, data: BookingUpdat
     booking.group_discount_amount = group_discount_amount
     booking.group_discount_funded_by = group_discount_funded_by
     booking.discount_amount = discount
+    booking.automatic_discount_amount = pricing_details.get("automatic_discount_amount", 0)
+    booking.automatic_discount_funded_by = pricing_details.get("automatic_discount_funded_by")
+    booking.manual_promo_discount_amount = pricing_details.get("manual_promo_discount_amount", 0)
+    booking.manual_promo_discount_funded_by = pricing_details.get("manual_promo_discount_funded_by")
     booking.promo_code = promo_code
     booking.promo_discount_funded_by = promo_discount_funded_by
     booking.tax_amount = tax

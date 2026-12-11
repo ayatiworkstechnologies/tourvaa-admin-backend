@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app.schemas.checkout import CheckoutStart
+from app.schemas.checkout import CheckoutConfirm, CheckoutStart
 from app.services.checkout import (
+    _confirmation_promo_code,
     _ensure_session_not_expired,
     _ensure_session_owner,
     start_session,
@@ -87,6 +88,12 @@ def test_expired_checkout_session_is_gone():
 
 def test_active_checkout_session_is_not_expired():
     _ensure_session_not_expired(session())
+
+
+def test_explicitly_removed_promo_does_not_fall_back_to_session_code():
+    assert _confirmation_promo_code(CheckoutConfirm(promo_code=None), {"promo_code": "OLD"}) is None
+    assert _confirmation_promo_code(CheckoutConfirm(promo_code="NEW"), {"promo_code": "OLD"}) == "NEW"
+    assert _confirmation_promo_code(CheckoutConfirm(), {"promo_code": "OLD"}) == "OLD"
 
 
 def test_naive_database_expiry_is_treated_as_utc():

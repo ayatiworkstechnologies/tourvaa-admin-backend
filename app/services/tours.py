@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.services.audit import log_audit
 from app.models.cms import Tour
+from app.models.customers import Customer
 from app.utils.money import apply_markup
 from app.utils.operations import get_or_404
 from app.models.tours import (
@@ -813,6 +814,7 @@ def _ser_discount(o: TourDiscount) -> dict:
         "category_name": o.category.category_name if o.category else None,
         "country_name": o.country.country_name if o.country else None,
         "discount_name": o.discount_name, "discount_code": o.discount_code,
+        "assigned_customer_id": o.assigned_customer_id,
         "discount_type": o.discount_type, "discount_value": o.discount_value,
         "discount_scope": o.discount_scope, "start_date": o.start_date, "end_date": o.end_date,
         "usage_limit": o.usage_limit, "used_count": o.used_count,
@@ -821,6 +823,22 @@ def _ser_discount(o: TourDiscount) -> dict:
         "show_on_website": bool(o.show_on_website) if o.show_on_website is not None else True,
         "created_at": o.created_at, "updated_at": o.updated_at,
     }
+
+
+def _validate_discount_assignee(db: Session, payload: dict) -> None:
+    customer_id = payload.get("assigned_customer_id")
+    if customer_id is None:
+        return
+    if not payload.get("discount_code"):
+        raise HTTPException(status_code=422, detail="Customer assignment is only supported for manual promo codes")
+    customer = db.query(Customer).filter(
+        Customer.id == customer_id,
+        Customer.user_id.isnot(None),
+        Customer.status == "active",
+        Customer.is_blocked.is_(False),
+    ).first()
+    if not customer:
+        raise HTTPException(status_code=422, detail="Promo codes can only be assigned to an active customer account")
 
 
 def _is_supplier_owned_discount(db: Session, discount: TourDiscount) -> bool:
@@ -931,6 +949,7 @@ def _assert_no_discount_overlap(
     *,
     start_date: datetime | None,
     end_date: datetime | None,
+    discount_code: str | None = None,
     scope: str,
     tour_id: int | None,
     category_id: int | None,
@@ -940,12 +959,14 @@ def _assert_no_discount_overlap(
     exact_tour_only: bool = False,
     creator_user_id: int | None = None,
 ) -> None:
-    """Prevent concurrent discounts from the same commercial owner.
+    """Prevent concurrent discounts of the same mode and commercial owner.
 
     Supplier and TourVaa offers remain separate intentional pricing stages:
     supplier discount -> markup -> TourVaa discount.  A portal user's
     duplicate check is further limited to offers originally created by that
     same user on that exact tour; ``funded_by`` alone is not authorship.
+    Manual codes and automatic offers can overlap because checkout applies
+    one entered code after the eligible automatic offers.
     """
     source = (funded_by or "SUPPLIER").upper()
     query = db.query(TourDiscount).filter(TourDiscount.status == "active")
@@ -958,6 +979,8 @@ def _assert_no_discount_overlap(
     active_discounts = query.all()
     for existing in active_discounts:
         if exclude_discount_id is not None and existing.id == exclude_discount_id:
+            continue
+        if bool(existing.discount_code) != bool(discount_code):
             continue
         # Keep the business boundary explicit even when this helper is used
         # with a test/different query implementation.
@@ -1037,7 +1060,8 @@ def _ser_discount_history(o: TourDiscountHistory) -> dict:
     return {
         "id": o.id, "discount_id": o.discount_id, "version_number": o.version_number,
         "change_type": o.change_type, "discount_type": o.discount_type, "discount_value": o.discount_value,
-        "start_date": o.start_date, "end_date": o.end_date, "reason": o.reason,
+        "start_date": o.start_date, "end_date": o.end_date,
+        "reason": o.reason,
         "changed_by": o.changed_by, "changed_by_name": o.changed_by_user.name if o.changed_by_user else None,
         "created_at": o.created_at,
     }
@@ -1147,6 +1171,7 @@ def create_discount(db: Session, tour_id: int, data: DiscountPayload, actor: Use
         if existing:
             raise HTTPException(status_code=409, detail="Discount code already exists")
     payload = data.model_dump()
+    _validate_discount_assignee(db, payload)
     from app.services.supplier_scope import is_supplier_user
     # Ownership determines the calculation stage; never trust the hidden
     # client field (the UI historically sent SUPPLIER for admin discounts).
@@ -1156,6 +1181,7 @@ def create_discount(db: Session, tour_id: int, data: DiscountPayload, actor: Use
             db,
             start_date=data.start_date,
             end_date=data.end_date,
+            discount_code=data.discount_code,
             scope=data.discount_scope,
             tour_id=tour_id,
             category_id=data.category_id,
@@ -1196,6 +1222,7 @@ def update_discount(db: Session, tour_id: int, disc_id: int, data: DiscountPaylo
             db,
             start_date=data.start_date,
             end_date=data.end_date,
+            discount_code=data.discount_code,
             scope=data.discount_scope,
             tour_id=tour_id,
             category_id=data.category_id,
@@ -1205,7 +1232,11 @@ def update_discount(db: Session, tour_id: int, disc_id: int, data: DiscountPaylo
             exact_tour_only=True,
             creator_user_id=actor.id,
         )
-    for key, value in data.model_dump().items():
+    payload = data.model_dump()
+    if "assigned_customer_id" not in data.model_fields_set:
+        payload["assigned_customer_id"] = o.assigned_customer_id
+    _validate_discount_assignee(db, payload)
+    for key, value in payload.items():
         setattr(o, key, value)
     # Editing a discount cannot silently transfer it between the supplier
     # and Tourvaa calculation stages.
@@ -1246,6 +1277,7 @@ def amend_discount(db: Session, tour_id: int, disc_id: int, data: DiscountAmendm
             db,
             start_date=o.start_date,
             end_date=data.new_end_date if data.new_end_date is not None else o.end_date,
+            discount_code=o.discount_code,
             scope=o.discount_scope,
             tour_id=tour_id,
             category_id=o.category_id,
@@ -1376,12 +1408,14 @@ def create_global_discount(db: Session, data, actor: User, request: Request | No
         if existing:
             raise HTTPException(status_code=409, detail="Discount code already exists")
     payload = data.model_dump()
+    _validate_discount_assignee(db, payload)
     payload["funded_by"] = "TOURVAA"
     if data.status == "active":
         _assert_no_discount_overlap(
             db,
             start_date=data.start_date,
             end_date=data.end_date,
+            discount_code=data.discount_code,
             scope=data.discount_scope,
             tour_id=data.tour_id,
             category_id=data.category_id,
@@ -1422,6 +1456,7 @@ def amend_global_discount(db: Session, discount_id: int, data: DiscountAmendment
             db,
             start_date=o.start_date,
             end_date=data.new_end_date if data.new_end_date is not None else o.end_date,
+            discount_code=o.discount_code,
             scope=o.discount_scope,
             tour_id=o.tour_id,
             category_id=o.category_id,
@@ -1458,6 +1493,7 @@ def update_global_discount(db: Session, discount_id: int, data: GlobalDiscountPa
             db,
             start_date=data.start_date,
             end_date=data.end_date,
+            discount_code=data.discount_code,
             scope=data.discount_scope,
             tour_id=data.tour_id,
             category_id=data.category_id,
@@ -1465,7 +1501,11 @@ def update_global_discount(db: Session, discount_id: int, data: GlobalDiscountPa
             funded_by=original_funded_by,
             exclude_discount_id=discount_id,
         )
-    for key, value in data.model_dump().items():
+    payload = data.model_dump()
+    if "assigned_customer_id" not in data.model_fields_set:
+        payload["assigned_customer_id"] = o.assigned_customer_id
+    _validate_discount_assignee(db, payload)
+    for key, value in payload.items():
         setattr(o, key, value)
     o.funded_by = original_funded_by
     _record_discount_version(db, o, "edited", actor)

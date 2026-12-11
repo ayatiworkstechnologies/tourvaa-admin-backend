@@ -379,6 +379,9 @@ class TourDiscount(Base):
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
     discount_name = Column(String(255), nullable=False)
     discount_code = Column(String(50), nullable=True, unique=True, index=True)
+    # Optional account assignment for private customer-specific promo codes.
+    # Null keeps existing general promo codes backward compatible.
+    assigned_customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
     discount_type = Column(String(20), nullable=False)
     discount_value = Column(Numeric(12, 2), nullable=False)
     discount_scope = Column(String(20), default="tour", nullable=False)
@@ -407,6 +410,7 @@ class TourDiscount(Base):
     tour = relationship("Tour", foreign_keys=[tour_id])
     category = relationship("TourCategory", foreign_keys=[category_id])
     country = relationship("Country", foreign_keys=[country_id])
+    assigned_customer = relationship("Customer", foreign_keys=[assigned_customer_id])
 
 
 class TourDiscountHistory(Base):
@@ -448,17 +452,23 @@ class TourDiscountRedemption(Base):
     __tablename__ = "tour_discount_redemptions"
     __table_args__ = (
         UniqueConstraint("discount_id", "booking_id", name="uq_tour_discount_redemption_booking"),
+        UniqueConstraint("discount_id", "customer_id", name="uq_tour_discount_redemption_customer"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
     discount_id = Column(Integer, ForeignKey("tour_discounts.id"), nullable=False, index=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
+    # Only customer-specific manual code redemptions populate this field.
+    # The unique pair prevents the same assigned code being redeemed twice by
+    # one account; historical and automatic redemptions remain NULL.
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
     discount_amount = Column(Numeric(12, 2), nullable=False)
     currency = Column(String(10), nullable=False, default="USD")
     applied_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
 
     discount = relationship("TourDiscount", foreign_keys=[discount_id])
     booking = relationship("Booking", foreign_keys=[booking_id])
+    customer = relationship("Customer", foreign_keys=[customer_id])
 
 
 class TourGroupDiscountTier(Base):
