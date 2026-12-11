@@ -167,7 +167,7 @@ def subscribe_newsletter(request: Request, data: NewsletterSubscribeRequest, db:
             db, event="newsletter_signup", entity_type="newsletter_subscriber", entity_id=subscriber.id,
             recipient_type="tourvaa_support", recipient_email=support_email, template_key="newsletter_signup",
             values={"email": email}, fallback_subject="New newsletter signup", fallback_html=body,
-            event_version=str(subscriber.updated_at or subscriber.created_at or subscriber.id),
+            event_version=str(subscriber.created_at or subscriber.id),
         )
     db.commit()
     return {"status": "success", "message": "You're subscribed! Watch your inbox for travel inspiration."}
