@@ -2,7 +2,8 @@ from datetime import timezone
 from decimal import Decimal
 
 from fastapi import HTTPException, Request
-from sqlalchemy import case, or_
+from sqlalchemy import case, delete, or_
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.services.audit import log_audit
@@ -10,6 +11,68 @@ from app.models.cms import City, Country, Currency, State, Tour, TourCategory, T
 from app.schemas.cms import CategoryPayload, CityPayload, CountryPayload, CurrencyPayload, StatePayload, StatusUpdate, SubcategoryPayload, TourPayload, slugify
 from app.utils.operations import get_or_404, simple_paginate
 from app.models.users import User
+
+
+def delete_tour_taxonomy(db: Session, item_id: int, actor: User, request: Request, *, subcategory: bool = False) -> None:
+    from app.models.affiliate_tracking import AffiliateCommissionRule
+    from app.models.tours import TourDiscount
+    from app.models.website_cms import HomepageContentBlock
+    from app.services.users import is_super_admin
+    from app.services.website_cms import home_section_taxonomy_slugs
+
+    if not is_super_admin(actor):
+        raise HTTPException(status_code=403, detail="Only a Super Admin can delete tour categories or subcategories.")
+
+    model = TourSubcategory if subcategory else TourCategory
+    kind = "subcategory" if subcategory else "category"
+    label = kind.capitalize()
+    dependencies = (
+        [(TourSubcategoryMap.subcategory_id, "tours")]
+        if subcategory else [
+            (TourSubcategory.category_id, "subcategories"),
+            (Tour.category_id, "tours"),
+            (TourDiscount.category_id, "discounts"),
+            (AffiliateCommissionRule.category_id, "affiliate commission rules"),
+        ]
+    )
+    try:
+        item = db.query(model).filter(model.id == item_id).with_for_update().first()
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"{label} not found.")
+        for field, dependency in dependencies:
+            if db.query(field).filter(field == item_id).with_for_update().first() is not None:
+                message = (
+                    "This category contains subcategories. Remove or reassign them before deleting."
+                    if dependency == "subcategories" else
+                    f"This {kind} is currently assigned to {dependency} and cannot be deleted. Please deactivate it instead."
+                )
+                raise HTTPException(status_code=409, detail=message)
+        keys = ["home_extra_sections"] if subcategory else ["home_extra_sections", "popular_searches"]
+        blocks = db.query(HomepageContentBlock).filter(HomepageContentBlock.key.in_(keys)).with_for_update().all()
+        for block in blocks:
+            data = block.data or {}
+            referenced = (
+                item_id in (data.get("categories") or []) if block.key == "popular_searches"
+                else item.slug in home_section_taxonomy_slugs(data, kind)
+            )
+            if referenced:
+                raise HTTPException(status_code=409, detail=f"This {kind} is referenced by Homepage CMS content. Remove or replace the CMS reference before deleting.")
+        old = _subcategory(item) if subcategory else _category(item)
+        # Use a direct DELETE so ORM relationships cannot null or cascade links.
+        db.execute(delete(model).where(model.id == item_id))
+        log_audit(db, actor=actor, action=f"delete_{kind}", entity_type=kind, entity_id=item_id, old_values=old, request=request)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"This {kind} is still in use. Please deactivate it instead.") from exc
+    except OperationalError as exc:
+        db.rollback()
+        if getattr(exc.orig, "args", (None,))[0] in {1205, 1213}:
+            raise HTTPException(status_code=409, detail=f"This {kind} is being updated. Please try again.") from exc
+        raise
 
 
 def _country(item: Country):

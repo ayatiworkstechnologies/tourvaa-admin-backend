@@ -58,7 +58,8 @@ def _money(inv: dict, value) -> str:
 def _plain_text_pdf(path: Path, data: dict) -> None:
     """Write a readable, standards-valid plain text PDF if ReportLab is unavailable."""
     inv = data
-    doc_label = str(inv.get("document_label") or "INVOICE")
+    confirmation = bool(inv.get("is_booking_confirmation"))
+    doc_label = str((inv.get("document_title") if confirmation else inv.get("document_label")) or "INVOICE")
     doc_num = str(inv.get("invoice_number") or "-")
     doc_date = str(inv.get("invoice_date") or "-")
     currency = inv.get("currency", "")
@@ -72,13 +73,14 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         "FROM:",
         f"  {inv.get('tourvaa_legal_business_name') or 'Tourvaa Ltd'}",
         f"  {inv.get('tourvaa_business_address') or '-'}",
-        f"  {inv.get('tourvaa_email') or 'support@tourvaa.com'} | {inv.get('tourvaa_website') or 'www.tourvaa.com'}",
+        "  " + " | ".join(filter(None, (inv.get("support_email"), inv.get("support_phone"), inv.get("support_url"))))
+        if confirmation else f"  {inv.get('tourvaa_email') or 'support@tourvaa.com'} | {inv.get('tourvaa_website') or 'www.tourvaa.com'}",
     ]
     if inv.get("tourvaa_gst_number"):
         lines.append(f"  GST No.: {inv['tourvaa_gst_number']}")
 
     lines.append("")
-    recipient_label = "RECEIVED FROM:" if inv.get("is_full_receipt") else "BILL TO:"
+    recipient_label = "CUSTOMER:" if confirmation else ("RECEIVED FROM:" if inv.get("is_full_receipt") else "BILL TO:")
     lines.append(recipient_label)
     if inv.get("is_agent") and inv.get("recipient_business_name"):
         lines.append(f"  {inv['recipient_business_name']}")
@@ -103,6 +105,10 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         f"Travel Date:       {inv.get('travel_date', '-')}",
         f"Travellers:        {inv.get('adult_count', 0)} adults, {inv.get('child_count', 0)} children",
     ]
+    if confirmation:
+        if inv.get("destination"):
+            lines.append(f"Destination:       {inv['destination']}")
+        lines.extend(inv.get("passenger_names") or [])
     if inv.get("lead_traveller"):
         lines.append(f"Lead traveller:    {inv['lead_traveller']}")
     if inv.get("pickup"):
@@ -161,7 +167,7 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         "-" * 64,
         f"Terms and Conditions: {inv.get('terms_url') or '-'}",
         f"Cancellation policy:  {inv.get('cancellation_policy') or '-'}",
-        f"Queries:              {inv.get('tourvaa_email') or inv.get('support_email') or 'support@tourvaa.com'}",
+        f"Queries:              {inv.get('support_url') if confirmation else (inv.get('tourvaa_email') or inv.get('support_email') or 'support@tourvaa.com')}",
     ]
     if due_val > 0 and inv.get("payment_link"):
         lines.append(f"Payment Link:         {inv['payment_link']}")
@@ -175,6 +181,7 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
 
 def _reportlab_pdf(path: Path, data: dict) -> None:
     inv = data
+    confirmation = bool(inv.get("is_booking_confirmation"))
 
     # 1. Resolve document classification & labels according to the 4 approved template types:
     is_agent = bool(inv.get("is_agent"))
@@ -184,7 +191,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     # Fallback derivation if flags were omitted
     doc_label = str(inv.get("document_label") or "")
-    if not is_booking_invoice and not is_deposit_document and not is_full_receipt:
+    if not confirmation and not is_booking_invoice and not is_deposit_document and not is_full_receipt:
         if "AGENT BOOKING" in doc_label or "agent_reservation" in doc_label.lower():
             is_booking_invoice = True
             is_agent = True
@@ -407,16 +414,19 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     # Rule 8: Hide optional rows when data is unavailable; do not print empty labels.
     # -------------------------------------------------------------
     tourvaa_name = inv.get("tourvaa_legal_business_name") or inv.get("invoice_brand_name") or "Tourvaa Ltd"
-    tourvaa_addr = inv.get("tourvaa_business_address") or "Level 1, 123 Queen Street, Auckland 1010, New Zealand"
-    tourvaa_email = inv.get("tourvaa_email") or inv.get("support_email") or "support@tourvaa.com"
+    tourvaa_addr = inv.get("tourvaa_business_address") or ("" if confirmation else "Level 1, 123 Queen Street, Auckland 1010, New Zealand")
+    tourvaa_email = inv.get("tourvaa_email") or inv.get("support_email") or ("" if confirmation else "support@tourvaa.com")
     tourvaa_web = inv.get("tourvaa_website") or inv.get("website") or "www.tourvaa.com"
     tourvaa_gst = inv.get("tourvaa_gst_number")
 
-    from_paragraphs = [
-        Paragraph(f"<b>{escape(str(tourvaa_name))}</b>", body_bold_style),
-        Paragraph(escape(str(tourvaa_addr)).replace("\n", "<br/>"), body_style),
-        Paragraph(f"{escape(str(tourvaa_email))} &nbsp;|&nbsp; {escape(str(tourvaa_web))}", body_style),
-    ]
+    from_paragraphs = [Paragraph(f"<b>{escape(str(tourvaa_name))}</b>", body_bold_style)]
+    if tourvaa_addr:
+        from_paragraphs.append(Paragraph(escape(str(tourvaa_addr)).replace("\n", "<br/>"), body_style))
+    contact = [tourvaa_email, tourvaa_web]
+    if confirmation:
+        contact.append(inv.get("support_phone"))
+    contact_html = " &nbsp;|&nbsp; ".join(escape(str(value)) for value in contact if value)
+    from_paragraphs.append(Paragraph(contact_html, body_style))
     if tourvaa_gst:
         from_paragraphs.append(Paragraph(f"GST No.: {escape(str(tourvaa_gst))}", body_style))
 
@@ -486,6 +496,8 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     adults = inv.get("adult_count") or 0
     children = inv.get("child_count") or 0
     travellers_text = f"{adults} adults, {children} children" if (adults or children) else (inv.get("traveller_names") or "-")
+    if confirmation:
+        travellers_text = f"{adults} {'adult' if adults == 1 else 'adults'}, {children} {'child' if children == 1 else 'children'}"
 
     booking_headers = [
         Paragraph("Booking Reference", th_style),
@@ -514,6 +526,8 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     # Rule 8: Hide optional rows when data is unavailable
     extra_details = []
+    if confirmation and inv.get("destination"):
+        extra_details.append(f"<b>Destination:</b> {escape(str(inv['destination']))}")
     if inv.get("lead_traveller"):
         extra_details.append(f"<b>Lead traveller:</b> {escape(str(inv['lead_traveller']))}")
     if inv.get("pickup"):
@@ -521,6 +535,11 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     if extra_details:
         story.append(Spacer(1, 0.08 * cm))
         story.append(Paragraph(" &nbsp;&nbsp;&nbsp;&nbsp; ".join(extra_details), body_style))
+    if confirmation and inv.get("passenger_names"):
+        story.append(Spacer(1, 0.08 * cm))
+        story.append(Paragraph("<b>Passenger details</b>", body_bold_style))
+        for name in inv["passenger_names"]:
+            story.append(Paragraph(escape(name), body_style))
 
     story.append(Spacer(1, 0.25 * cm))
 
@@ -545,7 +564,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         # Default single tour price item
         tour_price_val = inv.get("tour_price") or inv.get("subtotal_amount") or inv.get("total_amount") or 0
         items = [{
-            "description": "Total Tour Price",
+            "description": "Tour booking" if confirmation else "Total Tour Price",
             "quantity": f"{adults + children} travellers" if (adults + children) > 0 else "1",
             "total_price": tour_price_val,
         }]
@@ -616,12 +635,12 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     paid_to_date = inv.get("cumulative_paid") if inv.get("cumulative_paid") is not None else inv.get("amount_paid")
 
-    if is_booking_invoice:
-        # Page 1: Agent reservation invoice
+    if is_booking_invoice or confirmation:
+        balance_label = "OUTSTANDING BALANCE" if confirmation else "BALANCE DUE"
         summary_table_rows = [
             [Paragraph("Payment line", th_style), Paragraph("Amount / date", th_right_style)],
             [Paragraph("Amount paid to date", body_style), Paragraph(_money(inv, paid_to_date), td_right_style)],
-            [Paragraph("<b>BALANCE DUE</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("bal_due", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else NAVY_HEADER))],
+            [Paragraph(f"<b>{balance_label}</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("bal_due", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else NAVY_HEADER))],
         ]
         if balance_due_val > 0 and inv.get("balance_due_date"):
             summary_table_rows.append([
@@ -734,7 +753,12 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     # Notes & Booking/Payment Status
     due_date_str = escape(str(inv.get("balance_due_date") or "the stated due date"))
-    if is_booking_invoice:
+    if confirmation:
+        summary_note = ""
+        booking_status = escape(str(inv.get("booking_status") or "-"))
+        payment_status = escape(str(inv.get("payment_status") or "-").replace("_", " ").title())
+        status_line = f"<b>Booking status:</b> {booking_status} &nbsp;|&nbsp; <b>Payment status:</b> {payment_status}"
+    elif is_booking_invoice:
         summary_note = (
             f"Your booking has been reserved. Full payment of {_money(inv, balance_due_val)} "
             f"is due by {due_date_str}. Please ensure payment is received by the due date. "
@@ -758,8 +782,9 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         p_st = escape(str(inv.get("payment_status") or "Deposit Received").replace("_", " ").title())
         status_line = f"<b>Booking status:</b> {b_st} &nbsp;|&nbsp; <b>Payment status:</b> {p_st}"
 
-    story.append(Paragraph(summary_note, body_style))
-    story.append(Spacer(1, 0.08 * cm))
+    if summary_note:
+        story.append(Paragraph(summary_note, body_style))
+        story.append(Spacer(1, 0.08 * cm))
     story.append(Paragraph(status_line, body_style))
     story.append(Spacer(1, 0.18 * cm))
 
@@ -779,11 +804,19 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     tour_name_safe = escape(str(inv.get("tour_name") or "this tour"))
     cancel_policy_safe = escape(str(inv.get("cancellation_policy") or "Cancellation terms as recorded at booking."))
+    if confirmation:
+        cancel_policy_safe = cancel_policy_safe.replace("\n", "<br/>")
     story.append(Paragraph(f"Cancellation policy for {tour_name_safe}: {cancel_policy_safe}", body_style))
 
-    story.append(Paragraph(f'For booking or payment queries, contact <font color="#07566A">{escape(tourvaa_email)}</font>.', body_style))
+    if confirmation:
+        support_url = escape(str(inv["support_url"]), quote=True)
+        story.append(Paragraph(f'For booking or payment queries, <link href="{support_url}"><font color="#07566A"><u>contact Tourvaa</u></font></link>.', body_style))
+    else:
+        story.append(Paragraph(f'For booking or payment queries, contact <font color="#07566A">{escape(tourvaa_email)}</font>.', body_style))
 
-    if is_booking_invoice:
+    if confirmation:
+        closing_disclaimer = "Please retain this booking confirmation for your records."
+    elif is_booking_invoice:
         closing_disclaimer = "This invoice reflects the booking and payment information available at the issue date. Please retain it for your records."
     elif is_deposit_document:
         closing_disclaimer = "This document records the payment received to date and the remaining balance as at the issue date."
@@ -809,7 +842,10 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         story.append(Paragraph(pay_html, center_footer_style))
         story.append(Spacer(1, 0.1 * cm))
 
-    story.append(Paragraph(f"For booking or payment queries, contact {escape(tourvaa_email)} &nbsp;|&nbsp; {escape(tourvaa_web)}", center_footer_style))
+    if confirmation:
+        story.append(Paragraph(contact_html, center_footer_style))
+    else:
+        story.append(Paragraph(f"For booking or payment queries, contact {escape(tourvaa_email)} &nbsp;|&nbsp; {escape(tourvaa_web)}", center_footer_style))
     story.append(Paragraph(escape(str(inv.get("invoice_footer_legal") or "This document is generated by Tourvaa and reflects the financial status as of the issue date.")), center_footer_style))
 
     doc.build(story)
@@ -817,8 +853,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
 def generate_pdf(output_path: Path, invoice_data: dict) -> None:
     """
-    Generate an invoice PDF at `output_path`.
-    `invoice_data` contains all snapshot & calculated invoice fields.
+    Render a Tourvaa document from the supplied booking and payment data.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

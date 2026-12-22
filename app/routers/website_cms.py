@@ -193,6 +193,21 @@ def delete_country_page(item_id: int, db: Session = Depends(get_db), _=Depends(r
 def get_content_block(key: str, db: Session = Depends(get_db)):
     return {"status": "success", "data": service.get_content_block(db, key)}
 
+@router.get("/content-blocks/{key}/draft")
+def get_help_centre_draft(key: str, db: Session = Depends(get_db), _=Depends(require_any_permission(*CMS_VIEW_PERMS))):
+    return {"status": "success", "data": service.get_help_centre_draft(db, key)}
+
+
+@router.put("/content-blocks/{key}/draft")
+def save_help_centre_draft(key: str, data: ContentBlockPayload, db: Session = Depends(get_db), _=Depends(require_any_permission(*CMS_EDIT_PERMS, *CMS_CREATE_PERMS))):
+    return {"status": "success", "data": service.write_help_centre_draft(db, key, data)}
+
+
+@router.post("/content-blocks/{key}/publish")
+def publish_help_centre_draft(key: str, data: ContentBlockPayload, db: Session = Depends(get_db), _=Depends(require_any_permission(*CMS_EDIT_PERMS, *CMS_CREATE_PERMS))):
+    return {"status": "success", "data": service.write_help_centre_draft(db, key, data, publish=True)}
+
+
 @router.put("/content-blocks/{key}")
 def upsert_content_block(key: str, data: ContentBlockPayload, db: Session = Depends(get_db), _=Depends(require_any_permission(*CMS_EDIT_PERMS, *CMS_CREATE_PERMS))):
     return {"status": "success", "data": service.upsert_content_block(db, key, data)}

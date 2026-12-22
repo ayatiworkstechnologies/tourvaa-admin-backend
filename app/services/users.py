@@ -1,9 +1,11 @@
 from datetime import timedelta
+from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY
 
 from app.utils.money import utcnow
 
 from fastapi import HTTPException, Request
-from sqlalchemy import or_
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.roles import Role
@@ -700,6 +702,24 @@ def delete_user(
     actor: User | None = None,
     request: Request | None = None,
 ):
+    try:
+        return _delete_user(db, user_id, actor, request)
+    except IntegrityError as exc:
+        db.rollback()
+        args = getattr(exc.orig, "args", ())
+        # MySQL RESTRICT errors and equivalent SQLite test constraints.
+        if (args and args[0] in (1217, 1451)) or getattr(exc.orig, "sqlite_errorcode", None) == SQLITE_CONSTRAINT_FOREIGNKEY:
+            raise HTTPException(
+                status_code=409,
+                detail="This user has linked records that must be retained. Block the account instead.",
+            ) from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _delete_user(db: Session, user_id: int, actor: User | None, request: Request | None):
     user = get_user_by_id(db, user_id)
 
     if actor and actor.id == user.id:
@@ -715,13 +735,15 @@ def delete_user(
 
     from app.models.agents import Agent, AgentDocument
     from app.models.affiliates import Affiliate, AffiliateDocument
-    from app.models.affiliate_tracking import AffiliatePayout
+    from app.models.agent_ledger import AgentLedger, AgentPayout
+    from app.models.affiliate_tracking import AffiliateAttribution, AffiliateConversion, AffiliateLink, AffiliatePayout, AffiliateWalletTransaction
     from app.models.bookings import Booking, BookingCommunication, BookingStatusHistory, MessageReply
     from app.models.cancellations import CancellationRequest
     from app.models.checkout import CheckoutSession
     from app.models.cms import Tour
     from app.models.customers import Customer, CustomerCancellationRequest, CustomerCommunication
     from app.models.invoices import Invoice
+    from app.models.messaging import BookingConversation, Conversation
     from app.models.notifications import Notification, PushSubscription
     from app.models.payments import Payment, PaymentTransaction
     from app.models.suppliers import (
@@ -730,7 +752,7 @@ def delete_user(
         SupplierDocument,
         SupplierVehicle,
     )
-    from app.models.supplier_ledger import SupplierPayout
+    from app.models.supplier_ledger import SupplierLedger, SupplierPayout
     from app.models.tour_versions import TourVersion
     from app.models.website_cms import Blog
     from app.services.customers import delete_customer
@@ -744,6 +766,35 @@ def delete_user(
     ]
     for customer_id in linked_customer_ids:
         delete_customer(db, customer_id, actor=actor, request=request, commit=False)
+
+    # Check ownership through the linked profiles, even if the user's current
+    # role or approval status has changed since the history was recorded.
+    for profile, label, references in (
+        (Agent, "Agent", (Booking.agent_id, AgentLedger.agent_id, AgentPayout.agent_id)),
+        (Supplier, "Supplier", (Tour.supplier_id, Booking.supplier_id, SupplierLedger.supplier_id, SupplierPayout.supplier_id)),
+        (Affiliate, "Affiliate", (
+            Booking.affiliate_id, AffiliateLink.affiliate_id, AffiliateAttribution.affiliate_id,
+            AffiliateConversion.affiliate_id, AffiliatePayout.affiliate_id, AffiliateWalletTransaction.affiliate_id,
+        )),
+    ):
+        linked_profiles = select(profile.id).where(profile.user_id == user_id)
+        if any(db.query(column).filter(column.in_(linked_profiles)).first() is not None for column in references):
+            raise HTTPException(
+                status_code=409,
+                detail=f"This {label} account has linked operational or financial records. Block the account instead.",
+            )
+
+    if (
+        db.query(Conversation.id).filter(Conversation.participant_user_id == user_id).first() is not None
+        or db.query(BookingConversation.id).filter(or_(
+            BookingConversation.initiator_user_id == user_id,
+            BookingConversation.supplier_user_id == user_id,
+        )).first() is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="This user has linked conversations that must be retained. Block the account instead.",
+        )
 
     def nullify_reference(model, column):
         db.query(model).filter(column == user_id).update(

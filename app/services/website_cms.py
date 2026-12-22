@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.utils.money import utcnow
-from app.models.cms import Country, Tour
+from app.models.cms import City, Country, Tour, TourCategory, TourSubcategory
 from app.models.website_cms import (
     Blog, CmsPage, CmsPolicy, CountryPage, CustomerReview, ExternalLink,
     FavouriteCountryEntry, FooterLink, FooterSection, HandpickedTour,
@@ -28,7 +28,7 @@ from app.schemas.website_cms import (
 # The only keys HomepageContentBlock rows may use - keeps the generic
 # key/JSON store from accumulating arbitrary, unrendered keys over time.
 ALLOWED_CONTENT_BLOCK_KEYS = {
-    "hero_extras", "about_section", "blog_teaser", "airport_transfer",
+    "hero_extras", "about_section", "blog_teaser", "airport_transfer", "popular_searches",
     "travel_support", "newsletter_banner", "top_deals_section",
     "trending_section", "favourite_countries_section", "social_links",
     "destinations_page", "destination_styles", "destination_seasons", "top_bar", "trust_bar", "slogans", "handpicked_section", "countries_section", "testimonials_section", "faq_section", "tours_listing",
@@ -56,6 +56,7 @@ ALLOWED_CONTENT_BLOCK_KEYS = {
     # an `is_active` publish toggle, plus records blocks for each repeatable
     # list on the page).
     "terms_page_hero", "terms_page_sections",
+    "help_centre_page_hero", "help_centre_page_sections",
     "privacy_page_hero", "privacy_page_sections",
     "cookie_page_hero", "cookie_page_sections",
     "partner_terms_hero", "partner_terms_sections",
@@ -234,7 +235,12 @@ def _delete(db, model, item_id, label):
 
 # banners
 
-def list_banners(db, page, limit, active_only=False): return _list(db, HomepageBanner, _s_banner, page, limit, active_only)
+def list_banners(db, page, limit, active_only=False):
+    query = db.query(HomepageBanner)
+    if active_only:
+        query = query.filter(HomepageBanner.is_active.is_(True))
+    query = query.order_by(HomepageBanner.sort_order.asc(), HomepageBanner.id.asc())
+    return _paginate(query, page, limit, _s_banner)
 def create_banner(db, data: BannerPayload): return _create(db, HomepageBanner, data.model_dump(), _s_banner)
 def update_banner(db, item_id, data: BannerPayload): return _update(db, HomepageBanner, item_id, data.model_dump(exclude_unset=True), _s_banner, "Banner")
 def delete_banner(db, item_id): _delete(db, HomepageBanner, item_id, "Banner")
@@ -632,11 +638,71 @@ def list_active_country_pages_public(db):
 
 # generic homepage content blocks (see ALLOWED_CONTENT_BLOCK_KEYS above)
 
+POPULAR_SEARCH_MASTERS = {
+    "countries": (Country, Country.country_name, Country.slug, Country.status),
+    "cities": (City, City.city_name, None, None),
+    "categories": (TourCategory, TourCategory.category_name, TourCategory.slug, None),
+}
+
+
+def _popular_search_entries(db, selections, *, validate=False):
+    if validate and selections.keys() != POPULAR_SEARCH_MASTERS.keys():
+        raise HTTPException(status_code=422, detail="Provide countries, cities and categories as ordered ID lists")
+    entries = {}
+    for key, (model, name, slug, status) in POPULAR_SEARCH_MASTERS.items():
+        ids = selections.get(key, [])
+        valid = isinstance(ids, list) and all(type(item) is int and item > 0 for item in ids)
+        if not valid or len(ids) != len(set(ids)):
+            if validate:
+                raise HTTPException(status_code=422, detail=f"{key} must contain unique positive IDs")
+            ids = []
+        rows = {}
+        if ids:
+            columns = [model.id, name] + ([slug] if slug is not None else []) + ([status] if status is not None else [])
+            query = db.query(*columns).filter(model.id.in_(ids))
+            if validate and model is TourCategory:
+                query = query.order_by(model.id).with_for_update()
+            if model is City:
+                query = query.outerjoin(Country, Country.id == City.country_id).add_columns(Country.country_name)
+            for row in query.all():
+                entry = {"id": row[0], "name": row[1]}
+                if slug is not None:
+                    entry["slug"] = row[2]
+                if status is not None:
+                    entry["status"] = row[3]
+                if model is City:
+                    entry["country"] = row[2]
+                rows[row[0]] = entry
+        if validate and len(rows) != len(ids):
+            raise HTTPException(status_code=422, detail=f"One or more {key} selections no longer exist")
+        entries[key] = [rows[item] for item in ids if item in rows]
+    return entries
+
+
+def home_section_taxonomy_slugs(data, kind):
+    sections = data.get("sections", [])
+    if not isinstance(sections, list):
+        return set()
+    return {
+        section[kind] for section in sections
+        if isinstance(section, dict) and section.get("source", "category") == kind
+        and isinstance(section.get(kind), str) and section[kind]
+    }
+
+
+HELP_CENTRE_PAGE_BLOCKS = {"help_centre_page_hero", "help_centre_page_sections"}
+
+
 def get_content_block(db, key: str):
     if not _is_allowed_content_block_key(key):
         raise HTTPException(status_code=404, detail="Unknown content block")
     obj = db.query(HomepageContentBlock).filter(HomepageContentBlock.key == key).first()
-    return _s_content_block(obj, key)
+    result = _s_content_block(obj, key)
+    if key in HELP_CENTRE_PAGE_BLOCKS:
+        result["data"] = result["data"].get("published", {})
+    if key == "popular_searches" and obj is not None:
+        result["data"] = {**obj.data, "entries": _popular_search_entries(db, obj.data)}
+    return result
 
 
 def list_public_destination_guides(db):
@@ -713,9 +779,68 @@ def _validate_contact_offices(data: dict) -> None:
                 raise HTTPException(status_code=422, detail="Office map coordinates are out of range")
 
 
+def get_help_centre_draft(db, key: str):
+    if key not in HELP_CENTRE_PAGE_BLOCKS:
+        raise HTTPException(status_code=404, detail="Unknown Help Centre block")
+    row = db.query(HomepageContentBlock).filter_by(key=key).first()
+    result = _s_content_block(row, key)
+    result["data"] = result["data"].get("draft", {})
+    return result
+
+
+def write_help_centre_draft(db, key: str, payload: ContentBlockPayload, *, publish=False):
+    if key not in HELP_CENTRE_PAGE_BLOCKS:
+        raise HTTPException(status_code=404, detail="Unknown Help Centre block")
+    row = db.query(HomepageContentBlock).filter_by(key=key).with_for_update().first()
+    current = _s_content_block(row, key)
+    if payload.expected_version != current["version"]:
+        raise HTTPException(status_code=409, detail="Reload the Help Centre editor before saving or publishing")
+    stored = current["data"]
+    if publish:
+        if "draft" not in stored:
+            raise HTTPException(status_code=422, detail="Save a draft before publishing")
+        data = {**stored, "published": stored["draft"]}
+    else:
+        draft = payload.data
+        if key == "help_centre_page_hero":
+            valid = set(draft) == {"title", "subtitle"} and all(isinstance(value, str) for value in draft.values())
+        else:
+            items = draft.get("items")
+            valid = set(draft) == {"items"} and isinstance(items, list) and all(
+                isinstance(item, dict) and set(item) == {"title", "body"}
+                and all(isinstance(value, str) for value in item.values())
+                for item in items
+            )
+        if not valid:
+            raise HTTPException(status_code=422, detail="Invalid Help Centre content")
+        data = {**stored, "draft": draft}
+    if row is None:
+        row = HomepageContentBlock(key=key, data=data, version=1)
+        db.add(row)
+    else:
+        row.data = data
+        row.version += 1
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Reload the Help Centre editor before saving or publishing") from exc
+    db.refresh(row)
+    return {**_s_content_block(row, key), "data": data["draft"]}
+
+
 def upsert_content_block(db, key: str, data: ContentBlockPayload):
-    if not _is_allowed_content_block_key(key):
+    if key in HELP_CENTRE_PAGE_BLOCKS or not _is_allowed_content_block_key(key):
         raise HTTPException(status_code=404, detail="Unknown content block")
+    if key == "popular_searches":
+        _popular_search_entries(db, data.data, validate=True)
+    if key == "home_extra_sections":
+        for kind, model in (("category", TourCategory), ("subcategory", TourSubcategory)):
+            slugs = home_section_taxonomy_slugs(data.data, kind)
+            if slugs:
+                rows = db.query(model.slug).filter(model.slug.in_(slugs)).order_by(model.id).with_for_update().all()
+                if {row[0] for row in rows} != slugs:
+                    raise HTTPException(status_code=422, detail=f"A homepage section references a {kind} that no longer exists")
     if key == "contact_page_channels" and "contact_email" in data.data:
         contact_email = data.data["contact_email"]
         if not isinstance(contact_email, str):

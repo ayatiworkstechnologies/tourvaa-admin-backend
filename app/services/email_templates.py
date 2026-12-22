@@ -203,7 +203,7 @@ DEFAULT_EMAIL_TEMPLATES = [
             "Date: {{tour_date}}\n"
             "Customer: {{customer_name}}\n"
             "Adults: {{adults}}\n"
-            "Total: {{currency}} {{total}}\n\n"
+            "Supplier Net Payable: {{supplier_net_payable}}\n\n"
             "Please log in to your supplier portal to accept or decline this booking.\n\nView booking: {{portal_url}}"
         ),
     },
@@ -702,6 +702,8 @@ def validate_template_content(key: str, subject: str, body: str) -> None:
         return
     supported = set(_PLACEHOLDER_RE.findall(f"{defaults['subject']}\n{defaults['body']}"))
     supported.update({"button_text", "button_url", "login_url", "name"})
+    if key == "supplier_booking_assigned":
+        supported.update({"currency", "total"})
     used = set(_PLACEHOLDER_RE.findall(combined))
     unsupported = sorted(used - supported)
     if unsupported:

@@ -207,8 +207,16 @@ def render_database_email(db, key: str, values: dict, fallback_subject: str, fal
     if not template:
         return fallback_subject, fallback_html
 
+    body_template = template.body
+    if key == "supplier_booking_assigned":
+        if "supplier_net_payable" in values:
+            # Update the stock amount line in saved templates at render time.
+            body_template = body_template.replace("Total: {{currency}} {{total}}", "Supplier Net Payable: {{supplier_net_payable}}")
+        else:
+            # Older queued deliveries contain gross, so never use it as net.
+            values = {**values, "supplier_net_payable": "Unavailable"}
     subject = apply_template_values(template.subject, values)
-    body = apply_template_values(template.body, values)
+    body = apply_template_values(body_template, values)
 
     if "<html" in body.lower() or "<table" in body.lower():
         return subject, body
@@ -395,7 +403,7 @@ def _summary_card(rows: list[tuple[str, str]]) -> str:
     )
 
 
-def _booking_rows(booking_code: str, tour_name: str, tour_date: str, adults: int | str, currency: str, total: str | float, extra: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
+def _booking_rows(booking_code: str, tour_name: str, tour_date: str, adults: int | str, currency: str, total: str | float, extra: list[tuple[str, str]] | None = None, *, amount_label: str = "Total") -> list[tuple[str, str]]:
     rows = [
         ("Booking ID", esc(booking_code)),
         ("Tour", esc(tour_name)),
@@ -403,7 +411,10 @@ def _booking_rows(booking_code: str, tour_name: str, tour_date: str, adults: int
     ]
     rows.extend(extra or [])
     rows.append(("Adults", esc(adults)))
-    rows.append(("Total", f"{esc(currency)} {esc(total)}"))
+    if amount_label == "Total":
+        rows.append(("Total", f"{esc(currency)} {esc(total)}"))
+    else:
+        rows.append((amount_label, esc(total)))
     return rows
 
 
@@ -492,8 +503,10 @@ def booking_status_update_email(name: str, booking_code: str, tour_name: str, ne
     )
 
 
-def supplier_booking_assigned_email(supplier_name: str, booking_code: str, tour_name: str, tour_date: str, customer_name: str, adults: int | str, currency: str, total: str | float, portal_url: str):
-    summary = _summary_card(_booking_rows(booking_code, tour_name, tour_date, adults, currency, total, extra=[("Customer", esc(customer_name))]))
+def supplier_booking_assigned_email(supplier_name: str, booking_code: str, tour_name: str, tour_date: str, customer_name: str, adults: int | str, payable_display: str, portal_url: str):
+    rows = _booking_rows(booking_code, tour_name, tour_date, adults, "", payable_display,
+                         extra=[("Customer", esc(customer_name))], amount_label="Supplier Net Payable")
+    summary = _summary_card(rows)
     return base_email(
         "New booking assigned to you",
         f"Hi {esc(supplier_name)},",

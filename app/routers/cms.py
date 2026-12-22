@@ -6,6 +6,7 @@ from app.database import get_db
 from app.models.cms import City, Country, Currency, State, Tour, TourCategory, TourSubcategory
 from app.schemas.cms import CategoryPayload, CityPayload, CountryPayload, CurrencyPayload, StatePayload, StatusUpdate, SubcategoryPayload, TourCommissionUpdate, TourPayload
 from app.services.cms import _category, _city, _country, _currency, _state, _subcategory, _tour, delete_tour, get_tour, is_tour_publish_ready, list_categories, list_cities, list_countries, list_currencies, list_states, list_subcategories, list_tours, save_category, save_city, save_country, save_currency, save_state, save_subcategory, save_tour, update_status, update_tour_commission
+from app.services.cms import delete_tour_taxonomy
 from app.services.tour_import_export import build_import_template_workbook, build_tour_detail_workbook, import_tours, parse_tour_import_rows
 from app.auth.permissions import get_current_user, require_any_permission
 from app.utils.pagination import pagination_params
@@ -200,6 +201,12 @@ def category_status(category_id: int, data: StatusUpdate, request: Request, db: 
     return {"status": "success", "data": update_status(db, TourCategory, _category, category_id, data, current_user, "category", request)}
 
 
+@router.delete("/tour-categories/{category_id}")
+def remove_category(category_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    delete_tour_taxonomy(db, category_id, current_user, request)
+    return {"status": "success", "message": "Category deleted successfully."}
+
+
 @router.get("/tour-subcategories")
 def subcategories(params: dict = Depends(pagination_params), category_id: str = Query(default=""), db: Session = Depends(get_db), _=Depends(require_any_permission("subcategories.view"))):
     return {"status": "success", **list_subcategories(db, params["page"], params["limit"], params["search"], category_id)}
@@ -224,6 +231,12 @@ def edit_subcategory(subcategory_id: int, data: SubcategoryPayload, request: Req
 @router.patch("/tour-subcategories/{subcategory_id}/status")
 def subcategory_status(subcategory_id: int, data: StatusUpdate, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_any_permission("subcategories.disable", "subcategories.edit"))):
     return {"status": "success", "data": update_status(db, TourSubcategory, _subcategory, subcategory_id, data, current_user, "subcategory", request)}
+
+
+@router.delete("/tour-subcategories/{subcategory_id}")
+def remove_subcategory(subcategory_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    delete_tour_taxonomy(db, subcategory_id, current_user, request, subcategory=True)
+    return {"status": "success", "message": "Subcategory deleted successfully."}
 
 
 @router.get("/tours")

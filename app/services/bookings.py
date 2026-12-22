@@ -3812,11 +3812,20 @@ def _notify_supplier_booking_assigned(
         event_version=event_version,
     )
     if supplier.user and supplier.user.email:
+        currency = supplier_booking_currency(booking)
+        net_payable = booking.supplier_net_payable
+        amount = f"{money(net_payable):,.2f}" if net_payable is not None else "Unavailable"
+        payable_display = f"{currency} {amount}" if net_payable is not None else amount
         _send_booking_email(
             db, "supplier_booking_assigned",
-            {"name": supplier.supplier_name, "supplier_name": supplier.supplier_name, "booking_code": booking.booking_code, "tour_name": booking.tour_name, "tour_date": booking.tour_date or "", "customer_name": customer_name, "adults": booking.adults_count, "currency": supplier_booking_currency(booking), "total": supplier_booking_value(booking), "portal_url": portal_url, "button_text": "View booking", "button_url": portal_url},
+            {"name": supplier.supplier_name, "supplier_name": supplier.supplier_name,
+             "booking_code": booking.booking_code, "tour_name": booking.tour_name,
+             "tour_date": booking.tour_date or "", "customer_name": customer_name,
+             "adults": booking.adults_count, "currency": currency, "total": amount,
+             "supplier_net_payable": payable_display, "portal_url": portal_url,
+             "button_text": "View booking", "button_url": portal_url},
             f"New booking assigned - {booking.booking_code}",
-            supplier_booking_assigned_email(supplier.supplier_name, booking.booking_code, booking.tour_name, booking.tour_date or "", customer_name, booking.adults_count, supplier_booking_currency(booking), money_str(supplier_booking_value(booking)), portal_url),
+            supplier_booking_assigned_email(supplier.supplier_name, booking.booking_code, booking.tour_name, booking.tour_date or "", customer_name, booking.adults_count, payable_display, portal_url),
             supplier.user.email,
             event=event,
             entity_id=booking.id,
