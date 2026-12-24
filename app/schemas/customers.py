@@ -2,6 +2,7 @@ import re
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from app.schemas.landline import LandlineNumber
 from app.schemas.validation import normalize_e164_phone, normalize_optional_email
 
 PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,19}$")
@@ -10,6 +11,7 @@ MESSAGE_TYPES = {"admin_message", "customer_reply", "system_notification"}
 
 
 class CustomerCreate(BaseModel):
+    landline: LandlineNumber | None = None
     first_name: Optional[str] = Field(default=None, max_length=75)
     last_name: Optional[str] = Field(default=None, max_length=75)
     full_name: str = Field(min_length=1, max_length=150)
@@ -88,6 +90,7 @@ class CustomerLinkRequest(BaseModel):
 
 
 class CustomerUpdate(BaseModel):
+    landline: LandlineNumber | None = None
     first_name: Optional[str] = Field(default=None, max_length=75)
     last_name: Optional[str] = Field(default=None, max_length=75)
     full_name: Optional[str] = Field(default=None, min_length=1, max_length=150)
@@ -231,6 +234,7 @@ CANCELLATION_STATUSES = {
 
 
 class CustomerProfileUpdate(BaseModel):
+    landline: LandlineNumber | None = None
     # Reject misspelled or legacy payload keys instead of silently discarding
     # customer profile data at the API boundary.
     model_config = ConfigDict(extra="forbid")

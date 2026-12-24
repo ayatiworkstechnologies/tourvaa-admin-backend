@@ -108,6 +108,8 @@ def serialize_agent(item: Agent, *, mask_bank_details: bool = False):
             "gst_tax_number": item.business_info.gst_tax_number,
             "trading_name": item.business_info.trading_name,
             "business_email": item.business_info.business_email,
+            "landline": item.business_info.landline,
+            "landline_display": item.business_info.landline_display,
             "website_url": item.business_info.website_url,
             "business_registration_number": item.business_info.business_registration_number,
             "approval_status": item.business_info.approval_status,
@@ -458,8 +460,12 @@ def update_agent(db: Session, agent_id: int, data: AgentUpdate, actor: User, req
         if not item.business_info:
             item.business_info = AgentBusinessInfo(agent_id=item.id)
             db.add(item.business_info)
+        if "landline" in business_data and (
+            business_data["landline"] is None or business_data["landline"] != item.business_info.landline
+        ):
+            item.business_info.landline_display = None
         for key, value in business_data.items():
-            if value is not None:
+            if value is not None or key in {"landline", "landline_display"}:
                 setattr(item.business_info, key, value)
 
     if invoicing_data:

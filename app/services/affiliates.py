@@ -51,6 +51,7 @@ def serialize_affiliate(item: Affiliate, *, mask_bank_details: bool = False):
         "name": item.name,
         "email": item.email,
         "phone": item.phone,
+        "landline": item.landline,
         "website_url": item.website_url,
         "country_id": item.country_id,
         "city_id": item.city_id,
@@ -227,7 +228,7 @@ def update_affiliate(db: Session, affiliate_id: int, data: AffiliateUpdate, acto
             raise HTTPException(status_code=400, detail="Bank details are locked after saving. Contact Tourvaa support to request a change.")
 
     for key, value in update_data.items():
-        if value is not None:
+        if value is not None or key == "landline":
             setattr(item, key, str(value).strip() if isinstance(value, str) else value)
 
     if marketing_data:

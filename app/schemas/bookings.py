@@ -3,6 +3,8 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator
 import re
 
+from app.schemas.landline import LandlineNumber
+
 BOOKING_STATUSES = {"draft", "pending_payment", "pending_supplier_assignment", "payment_authorized", "pending_supplier_acceptance", "supplier_accepted", "supplier_reassignment_required", "confirmed", "ready_to_travel", "ongoing", "completed", "cancellation_requested", "cancelled", "declined", "refunded", "upcoming", "postponed"}
 SUPPLIER_ACCEPTANCE_STATUSES = {"not_assigned", "pending", "accepted", "declined", "expired"}
 PAYMENT_STATUSES = {"unpaid", "pending", "authorized", "partially_paid", "paid", "failed", "refund_pending", "refunded", "partially_refunded", "voided", "partial"}
@@ -15,6 +17,7 @@ MESSAGE_TYPES = {"admin_message", "customer_reply", "supplier_update", "agent_me
 
 
 class BookingTravellerPayload(BaseModel):
+    landline: LandlineNumber | None = None
     traveller_type: str
     first_name: str = ""
     last_name: str = ""

@@ -1,6 +1,7 @@
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.schemas.auth import validate_strong_password
+from app.schemas.landline import LandlineNumber
 from app.schemas.validation import normalize_e164_phone
 from app.utils.operations import ACTIVE_STATUSES
 
@@ -86,6 +87,7 @@ class SupplierContactUpdate(BaseModel):
         return normalize_e164_phone(value)
 
 class SupplierBusinessInfoUpdate(BaseModel):
+    landline: LandlineNumber | None = None
     years_in_business: int | None = Field(default=None, ge=0)
     certificate_of_incorporation: str | None = Field(default=None, max_length=255)
     monthly_customers_count: int | None = Field(default=None, ge=0)

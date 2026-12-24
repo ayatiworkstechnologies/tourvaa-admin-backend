@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.services.audit import log_audit
+from app.services.booking_references import BOOKING_REFERENCE_PREFIXES, allocate_booking_reference
 from app.services.payments import serialize_payment
 from app.models.bookings import (
     Booking,
@@ -1459,7 +1460,7 @@ def _supplier_payment_summary(db: Session, booking: Booking) -> dict | None:
 
 
 def serialize_traveller(t: BookingTraveller) -> dict:
-    return {"id": t.id, "traveller_type": t.traveller_type, "first_name": t.first_name, "last_name": t.last_name, "full_name": t.full_name, "date_of_birth": t.date_of_birth, "age": t.age, "gender": t.gender, "nationality": t.nationality, "passport_number": _mask_passport(t.passport_number), "passport_expiry_date": t.passport_expiry_date, "email": t.email, "phone": t.phone, "is_primary_contact": bool(t.is_primary_contact), "special_requirements": t.special_requirements, "pickup_location": t.pickup_location, "emergency_contact": t.emergency_contact}
+    return {"id": t.id, "traveller_type": t.traveller_type, "first_name": t.first_name, "last_name": t.last_name, "full_name": t.full_name, "date_of_birth": t.date_of_birth, "age": t.age, "gender": t.gender, "nationality": t.nationality, "passport_number": _mask_passport(t.passport_number), "passport_expiry_date": t.passport_expiry_date, "email": t.email, "phone": t.phone, "landline": t.landline, "is_primary_contact": bool(t.is_primary_contact), "special_requirements": t.special_requirements, "pickup_location": t.pickup_location, "emergency_contact": t.emergency_contact}
 
 
 def serialize_activity(a: BookingOptionalActivity) -> dict:
@@ -2594,9 +2595,13 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
     # Freeze the exact cancellation terms available at booking time. This is
     # later used by invoices, receipts, and confirmation documents.
     booking.cancellation_policy_snapshot = _cancellation_policy_summary(db, booking)
+    if booking.booking_source in BOOKING_REFERENCE_PREFIXES:
+        booking.created_at = utcnow()
+        booking.booking_code = allocate_booking_reference(db, booking.booking_source, booking.created_at)
     db.add(booking)
     db.flush()
-    booking.booking_code = _booking_code(db, booking.id, booking.booking_source)
+    if not booking.booking_code:
+        booking.booking_code = _booking_code(db, booking.id, booking.booking_source)
     # Record the exact discount row that was consumed.  The old aggregate
     # ``used_count`` cannot identify a booking, so this is deliberately saved
     # alongside the new booking rather than reconstructed later from a code.
@@ -2618,7 +2623,7 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
         calendar.booked_seats += adults + children
     for t in data.travellers:
         full = t.full_name or f"{t.first_name} {t.last_name}".strip()
-        db.add(BookingTraveller(booking_id=booking.id, traveller_type=t.traveller_type, first_name=t.first_name, last_name=t.last_name, full_name=full, date_of_birth=_parse_dt(t.date_of_birth), age=t.age, gender=t.gender, nationality=t.nationality, passport_number=t.passport_number, passport_expiry_date=_parse_dt(t.passport_expiry_date), email=t.email, phone=t.phone, is_primary_contact=1 if t.is_primary_contact else 0, special_requirements=t.special_requirements))
+        db.add(BookingTraveller(booking_id=booking.id, traveller_type=t.traveller_type, first_name=t.first_name, last_name=t.last_name, full_name=full, date_of_birth=_parse_dt(t.date_of_birth), age=t.age, gender=t.gender, nationality=t.nationality, passport_number=t.passport_number, passport_expiry_date=_parse_dt(t.passport_expiry_date), email=t.email, phone=t.phone, landline=t.landline if t.is_primary_contact else None, is_primary_contact=1 if t.is_primary_contact else 0, special_requirements=t.special_requirements))
     customer_addon_rows = []
     for row, qty, unit, total in activities:
         booking_row = BookingOptionalActivity(booking_id=booking.id, tour_optional_activity_id=row.id, activity_name_snapshot=row.activity_name, quantity=qty, unit_price=unit, total_price=total)

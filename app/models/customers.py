@@ -9,6 +9,8 @@ from app.database import Base
 class Customer(Base):
     __tablename__ = "customers"
 
+    landline = Column(String(20), nullable=True)
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     customer_code = Column(String(30), unique=True, nullable=True, index=True)

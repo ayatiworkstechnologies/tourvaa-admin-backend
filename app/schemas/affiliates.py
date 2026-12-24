@@ -1,11 +1,13 @@
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.schemas.auth import validate_strong_password
+from app.schemas.landline import LandlineNumber
 from app.schemas.validation import normalize_e164_phone
 from app.utils.operations import ACTIVE_STATUSES, APPROVAL_STATUSES
 
 
 class AffiliateCreate(BaseModel):
+    landline: LandlineNumber | None = None
     business_type: str = Field(default="", max_length=75)
     name: str = Field(min_length=1, max_length=150)
     email: EmailStr
@@ -83,6 +85,7 @@ class AffiliateInvoicingUpdate(BaseModel):
 
 
 class AffiliateUpdate(BaseModel):
+    landline: LandlineNumber | None = None
     business_type: str | None = Field(default=None, max_length=75)
     name: str | None = Field(default=None, max_length=150)
     email: EmailStr | None = None
@@ -103,6 +106,7 @@ class AffiliateUpdate(BaseModel):
 
 
 class AffiliateSelfUpdate(BaseModel):
+    landline: LandlineNumber | None = None
     model_config = ConfigDict(extra="forbid")
 
     # Self-service fields only -- status, admin_comments, and

@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Optional
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.models.checkout import CheckoutSession
@@ -209,7 +210,14 @@ def confirm_session(db: Session, session_key: str, body: CheckoutConfirm, curren
 
     payload = s.data or {}
     travellers_raw = payload.get("travellers", [])
-    travellers = [BookingTravellerPayload(**t) for t in travellers_raw]
+    try:
+        travellers = [BookingTravellerPayload(**t) for t in travellers_raw]
+    except ValidationError as exc:
+        message = next(
+            (error["msg"] for error in exc.errors() if error["loc"] == ("landline",)),
+            "Check the saved traveller details and try again.",
+        )
+        raise HTTPException(status_code=422, detail=message.removeprefix("Value error, ")) from exc
     adults = int(payload.get("adults") or 1)
     children = int(payload.get("children") or 0)
 

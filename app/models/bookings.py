@@ -1,8 +1,16 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
 from app.database import Base
+
+
+class BookingReferenceSequence(Base):
+    __tablename__ = "booking_reference_sequences"
+
+    prefix = Column(String(4), primary_key=True)
+    year = Column(Integer, primary_key=True)
+    last_sequence = Column(BigInteger, nullable=False)
 
 
 class Booking(Base):
@@ -233,6 +241,8 @@ class Booking(Base):
 
 class BookingTraveller(Base):
     __tablename__ = "booking_travellers"
+
+    landline = Column(String(20), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)

@@ -211,6 +211,7 @@ def serialize_supplier(item: Supplier, *, mask_bank_details: bool = False):
                 "business_registration_number": item.business_info.business_registration_number,
                 "trading_name": item.business_info.trading_name,
                 "business_email": item.business_info.business_email,
+                "landline": item.business_info.landline,
                 "website_url": item.business_info.website_url,
             } if item.business_info else None,
             "invoicing": {

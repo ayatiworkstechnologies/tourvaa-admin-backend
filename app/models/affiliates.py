@@ -8,6 +8,8 @@ from app.database import Base
 class Affiliate(Base):
     __tablename__ = "affiliates"
 
+    landline = Column(String(20), nullable=True)
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     affiliate_code = Column(String(30), unique=True, nullable=True, index=True)

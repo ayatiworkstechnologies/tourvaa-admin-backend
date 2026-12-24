@@ -76,6 +76,9 @@ class AgentContact(Base):
 class AgentBusinessInfo(Base):
     __tablename__ = "agent_business_info"
 
+    landline = Column(String(20), nullable=True)
+    landline_display = Column(String(60), nullable=True)
+
     id = Column(Integer, primary_key=True, index=True)
     agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False, unique=True, index=True)
     years_in_business = Column(Integer, default=0, nullable=False)

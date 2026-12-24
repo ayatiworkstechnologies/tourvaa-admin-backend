@@ -1,6 +1,8 @@
+import phonenumbers
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.schemas.auth import validate_strong_password
+from app.schemas.landline import LandlineNumber
 from app.schemas.validation import normalize_e164_phone
 from app.utils.operations import ACTIVE_STATUSES, APPROVAL_STATUSES, VALUE_TYPES
 
@@ -85,6 +87,8 @@ class AgentContactUpdate(BaseModel):
 
 
 class AgentBusinessInfoUpdate(BaseModel):
+    landline: LandlineNumber | None = None
+    landline_display: str | None = Field(default=None, max_length=60)
     years_in_business: int | None = Field(default=None, ge=0)
     certificate_of_incorporation: str | None = Field(default=None, max_length=255)
     monthly_customers_count: int | None = Field(default=None, ge=0)
@@ -96,6 +100,25 @@ class AgentBusinessInfoUpdate(BaseModel):
     business_email: EmailStr | None = None
     website_url: str | None = Field(default=None, max_length=255)
     business_registration_number: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_landline_display(self):
+        if self.landline_display is None:
+            return self
+
+        message = "The displayed landline must match the validated landline number."
+        if not self.landline:
+            raise ValueError(message)
+        canonical = phonenumbers.parse(self.landline, None)
+        try:
+            entered = phonenumbers.parse(
+                self.landline_display, phonenumbers.region_code_for_number(canonical),
+            )
+        except phonenumbers.NumberParseException as exc:
+            raise ValueError(message) from exc
+        if entered.extension or phonenumbers.format_number(entered, phonenumbers.PhoneNumberFormat.E164) != self.landline:
+            raise ValueError(message)
+        return self
 
     @field_validator("business_email", mode="before")
     @classmethod

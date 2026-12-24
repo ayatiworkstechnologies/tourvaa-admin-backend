@@ -486,9 +486,7 @@ def _get_percentage_setting(db: Session, key: str, default: str) -> "Decimal":
 
 
 def get_booking_prefix(db: Session) -> str:
-    """Admin-configured booking-code prefix (AppSetting key "booking_prefix",
-    default "TVA") -- see services.bookings._booking_code, which appends
-    "C"/customer or "A"/agent plus the booking id (e.g. TVAC-1024)."""
+    """Configured prefix for the legacy ID-based booking code format."""
     setting = db.query(AppSetting).filter(AppSetting.key == "booking_prefix").first()
     value = (setting.value if setting else None) or "TVA"
     return str(value).strip() or "TVA"

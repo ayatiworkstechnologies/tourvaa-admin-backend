@@ -64,6 +64,7 @@ def serialize_customer(customer: Customer, db: Session | None = None):
         "full_name": customer.full_name,
         "email": customer.email,
         "phone": customer.phone,
+        "landline": customer.landline,
         "phone_country_code": customer.phone_country_code,
         "date_of_birth": customer.date_of_birth,
         "gender": customer.gender,
@@ -486,6 +487,7 @@ def create_customer(
         full_name=data.full_name.strip(),
         email=email,
         phone=data.phone.strip(),
+        landline=data.landline,
         country_id=data.country_id,
         city_id=data.city_id,
         address_line_1=data.address_line_1.strip(),
@@ -587,6 +589,9 @@ def update_customer(
         value = getattr(data, field)
         if value is not None:
             setattr(customer, field, value)
+
+    if "landline" in data.model_fields_set:
+        customer.landline = data.landline
 
     # The customer portal saves a human-readable Country. Keep the normalized
     # foreign key in sync so a stale legacy country_id cannot override the
