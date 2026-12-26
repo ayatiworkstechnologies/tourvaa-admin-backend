@@ -62,3 +62,6 @@ Thumbs.db
 
 # Private keys
 *.pem
+*.key
+*.p12
+*.pfx

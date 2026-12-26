@@ -54,6 +54,8 @@ def _s_method(r: AffiliatePayoutMethod) -> dict:
 # payout methods
 
 def create_payout_method(db: Session, affiliate_id: int, data: AffiliatePayoutMethodCreate) -> dict:
+    if data.method_type.strip().lower() == "paypal":
+        raise HTTPException(status_code=422, detail="Select bank transfer for affiliate payouts.")
     if data.is_default:
         db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id).update({"is_default": False})
     method = AffiliatePayoutMethod(affiliate_id=affiliate_id, **data.model_dump())
@@ -64,7 +66,7 @@ def create_payout_method(db: Session, affiliate_id: int, data: AffiliatePayoutMe
 
 
 def list_payout_methods(db: Session, affiliate_id: int) -> list:
-    return [_s_method(r) for r in db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id).order_by(AffiliatePayoutMethod.id.desc()).all()]
+    return [_s_method(r) for r in db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id, AffiliatePayoutMethod.method_type != "paypal").order_by(AffiliatePayoutMethod.id.desc()).all()]
 
 
 def update_payout_method(db: Session, affiliate_id: int, method_id: int, data: AffiliatePayoutMethodUpdate) -> dict:
@@ -164,20 +166,39 @@ def get_wallet_summary(db: Session, affiliate_id: int) -> dict:
         return c.final_commission if c.final_commission is not None else c.commission_amount
 
     completed_conversions = {c.id for c in conversions if is_booking_payout_eligible(c.booking)}
-    pending = money(sum(amt(c) for c in conversions if c.id in completed_conversions and c.status in payable_statuses and c.id not in held_conversion_ids))
-    held = money(sum(amt(c) for c in conversions if c.id in held_conversion_ids))
-    paid = money(sum(amt(c) for c in conversions if c.status == "paid"))
-    lifetime = money(sum(amt(c) for c in conversions if c.status not in ("void", "reversed")))
+    by_currency = {}
+    for row in conversions:
+        code = (row.currency or "USD").strip().upper()
+        group = by_currency.setdefault(code, dict.fromkeys(
+            ("available_balance", "pending_payout_balance", "paid_lifetime", "lifetime_earnings"), money(0)
+        ))
+        value = money(amt(row))
+        if row.id in completed_conversions and row.status in payable_statuses and row.id not in held_conversion_ids:
+            group["available_balance"] += value
+        if row.id in held_conversion_ids:
+            group["pending_payout_balance"] += value
+        if row.status == "paid":
+            group["paid_lifetime"] += value
+        if row.status not in ("void", "reversed"):
+            group["lifetime_earnings"] += value
+
+    # Preserve legacy scalar fields for older clients. Display clients use the groups.
+    def legacy_total(field):
+        return money(sum(group[field] for group in by_currency.values()))
 
     ledger_rows = db.query(AffiliateWalletTransaction.amount).filter(AffiliateWalletTransaction.affiliate_id == affiliate_id).all()
     ledger_balance = money(sum(row[0] for row in ledger_rows))
 
     return {
         "affiliate_id": affiliate_id,
-        "available_balance": str(pending),
-        "pending_payout_balance": str(held),
-        "paid_lifetime": str(paid),
-        "lifetime_earnings": str(lifetime),
+        "balances_by_currency": [
+            {"currency": code, **{key: str(value) for key, value in totals.items()}}
+            for code, totals in sorted(by_currency.items())
+        ],
+        "available_balance": str(legacy_total("available_balance")),
+        "pending_payout_balance": str(legacy_total("pending_payout_balance")),
+        "paid_lifetime": str(legacy_total("paid_lifetime")),
+        "lifetime_earnings": str(legacy_total("lifetime_earnings")),
         "ledger_balance": str(ledger_balance),
         "available_balances": get_available_balances(db, affiliate_id),
     }
@@ -201,7 +222,7 @@ def request_payout(db: Session, affiliate: Affiliate, data: AffiliatePayoutReque
     if (affiliate.status or "").lower() != "active":
         raise HTTPException(status_code=403, detail="Affiliate account is not active")
 
-    method = db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.id == data.payout_method_id, AffiliatePayoutMethod.affiliate_id == affiliate.id, AffiliatePayoutMethod.is_active == True).first()  # noqa: E712
+    method = db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.id == data.payout_method_id, AffiliatePayoutMethod.affiliate_id == affiliate.id, AffiliatePayoutMethod.method_type != "paypal", AffiliatePayoutMethod.is_active == True).first()  # noqa: E712
     if not method:
         raise HTTPException(status_code=404, detail="Payout method not found")
 

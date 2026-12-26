@@ -15,6 +15,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
+from typing import Literal
+from app.models.affiliates import Affiliate
+from app.models.affiliate_tracking import AffiliateConversion
+from app.services.report_records import eligible_report_bookings, latest_records, record_status
 from app.models.agents import Agent
 from app.models.audit import AuditLog
 from app.services.audit import log_audit
@@ -32,7 +36,7 @@ from app.models.payments import Payment
 from app.models.reports import ReportSchedule
 from app.models.suppliers import Supplier
 from app.models.users import User
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -311,163 +315,205 @@ def cancellations(params: dict = Depends(_period_params), db: Session = Depends(
     return {"status": "success", "data": [{"booking_id": b.id, "booking_code": b.booking_code, "reason": b.cancellation_reason, "cancelled_at": b.cancelled_at, "amount": _money(b.final_amount)} for b in rows]}
 
 
-@router.get("/suppliers")
-def supplier_report(
-    params: dict = Depends(_period_params),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_any_permission("reports.view", "reports.supplier", "reports.admin")),
-):
-    _require_admin_report(current_user)
-    query = db.query(Supplier.id, Supplier.supplier_name, Booking.id, Booking.currency, Booking.final_amount).join(Booking, Booking.supplier_id == Supplier.id, isouter=True)
+def _require_audience_admin(actor):
+    from app.services.report_records import is_back_office
+
+    _require_admin_report(actor)
+    if not is_back_office(actor):
+        raise HTTPException(403, "Audience reports are restricted to administrators")
+
+
+def _report_currency(currency: str) -> str:
+    if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+        raise HTTPException(422, "Invalid currency code")
+    return currency.upper()
+
+
+class ReportStatus(BaseModel):
+    audience: Literal["supplier", "agent", "affiliate", "customer"]
+    party_id: int = Field(gt=0)
+    status: Literal["pending", "paid", "overdue"]
+    reference: str = Field(min_length=1, max_length=128)
+
+
+@router.patch("/audience/booking/{booking_id}/status")
+def update_report_status(booking_id: int, data: ReportStatus, request: Request, db: Session = Depends(get_db),
+                         current_user: User = Depends(require_any_permission("reports.admin"))):
+    _require_audience_admin(current_user)
+    return {"status": "success", "data": record_status(db, booking_id, data, current_user, request)}
+
+
+AUDIENCES = {
+    "supplier": (Supplier, "supplier_name"),
+    "agent": (Agent, "agent_name"),
+    "affiliate": (Affiliate, "name"),
+    "customer": (Customer, "full_name"),
+}
+
+
+def _report_bookings(db, audience, entity_id, params):
+    if audience not in AUDIENCES:
+        raise HTTPException(400, "Unknown report audience")
+    column = getattr(Booking, f"{audience}_id")
+    query = db.query(Booking).options(joinedload(Booking.customer)).filter(
+        eligible_report_bookings(audience),
+    )
+    if entity_id:
+        query = query.filter(column == entity_id)
     query = _apply_range(query, Booking.created_at, params["start"], params["end"])
-    agg: dict[int, dict] = {}
-    for sid, name, booking_id, currency, amount in query.all():
-        bucket = agg.setdefault(sid, {"name": name, "count": 0, "amount": 0.0})
-        if booking_id is not None:
-            bucket["count"] += 1
-            bucket["amount"] += _amount_to_usd(amount, currency)
-    return {"status": "success", "data": [{"supplier_id": sid, "supplier_name": v["name"], "bookings": v["count"], "amount": _money(v["amount"])} for sid, v in agg.items()]}
+    return query.order_by(Booking.created_at.desc(), Booking.id.desc()).all()
+
+
+def _report_amount(booking, value, source, target):
+    """Use the locked booking pair before consulting any display exchange rate."""
+    from app.services.currency import convert_amount
+    value = Decimal(str(value or 0))
+    source = (source or "USD").upper()
+    payer = (booking.currency or "USD").upper()
+    settlement = (booking.supplier_currency or payer).upper()
+    if not value or source == target:
+        return Decimal(_money(value))
+    if booking.exchange_rate and booking.exchange_rate > 0:
+        rate = Decimal(str(booking.exchange_rate))
+        if source == settlement and target == payer:
+            return Decimal(_money(value * rate))
+        if source == payer and target == settlement:
+            return Decimal(_money(value / rate))
+    try:
+        return convert_amount(value, source, target)[0]
+    except ValueError as exc:
+        raise HTTPException(422, "Exchange rate unavailable for the selected report currency.") from exc
+
+
+def _report_values(db, audience, bookings, currency="USD"):
+    """Round each converted line once so row totals, drilldowns and exports agree."""
+    from app.models.supplier_ledger import SupplierLedger
+    from app.services.affiliate_tracking import is_booking_payout_eligible
+    from app.services.bookings import _balance_due_date, commission_before_cap
+    ids = [b.id for b in bookings]
+    ledgers = {}
+    invoices = {}
+    if ids and audience != "customer":
+        model = {"supplier": SupplierLedger, "agent": AgentLedger, "affiliate": AffiliateConversion}[audience]
+        ledgers = {item.booking_id: item for item in db.query(model).filter(model.booking_id.in_(ids)).order_by(model.id)}
+    if ids and audience in ("agent", "affiliate", "customer"):
+        invoices = {item.booking_id: item for item in db.query(Invoice).filter(Invoice.booking_id.in_(ids)).order_by(Invoice.id)}
+    now = utcnow()
+    for b in bookings:
+        settlement = b.supplier_currency or b.currency
+        value = _report_amount(b, b.final_amount, b.currency, currency)
+        paid = _report_amount(b, b.amount_paid, b.currency, currency)
+        # Allocate the conversion rounding cent to the open balance only if
+        # the source amounts reconcile. Never recreate a refunded balance.
+        if b.amount_pending and b.final_amount == (b.amount_paid or 0) + b.amount_pending:
+            pending = value - paid
+        else:
+            pending = _report_amount(b, b.amount_pending, b.currency, currency)
+        revenue = _report_amount(b, b.tourvaa_net_revenue if b.tourvaa_net_revenue is not None else b.tourvaa_gross_revenue, settlement, currency)
+        completed = b.booking_status == "completed"
+        capped = False
+        earnings = commission_paid = outstanding = commission_due = overdue = Decimal(0)
+        if pending and audience in ("agent", "affiliate", "customer"):
+            invoice = invoices.get(b.id)
+            due = b.payment_due_date or (invoice.balance_due_date if invoice and invoice.balance_due_date != b.tour_start_date else None)
+            due = due or _balance_due_date(db, b) or (invoice.balance_due_date if invoice else None)
+            if due and (due.date() if isinstance(due, datetime) else due) < now.date():
+                overdue = pending
+        if audience == "supplier":
+            ledger = ledgers.get(b.id)
+            if ledger and ledger.supplier_id == b.supplier_id and ledger.status != "refunded":
+                earnings = _report_amount(b, ledger.net_payable, ledger.currency, currency)
+            else:
+                earnings = _report_amount(b, b.supplier_net_payable, settlement, currency)
+        elif audience == "customer":
+            earnings = paid
+        else:
+            entry = ledgers.get(b.id)
+            if entry and getattr(entry, f"{audience}_id") == getattr(b, f"{audience}_id") and entry.status not in ("refunded", "reversed", "void"):
+                earnings = _report_amount(b, entry.commission_amount, entry.currency, currency)
+                capped = commission_before_cap(
+                    b, entry.eligible_amount if audience == "affiliate" else b.agent_commission_base_amount,
+                    entry.commission_percentage, entry.commission_amount, affiliate=audience == "affiliate",
+                ) is not None
+                if audience == "agent":
+                    commission_paid = _report_amount(b, entry.amount_paid, entry.currency, currency)
+                    outstanding = (
+                        earnings - commission_paid
+                        if entry.amount_pending and entry.commission_amount == entry.amount_paid + entry.amount_pending
+                        else _report_amount(b, entry.amount_pending, entry.currency, currency)
+                    )
+                    commission_due = outstanding if completed else Decimal(0)
+                else:
+                    commission_paid = earnings if entry.status == "paid" else Decimal(0)
+                    outstanding = earnings - commission_paid
+                    commission_due = outstanding if is_booking_payout_eligible(b, now=now) else Decimal(0)
+            elif not entry and audience == "agent" and b.amount_paid:
+                earnings = _report_amount(b, b.agent_commission_amount, settlement, currency)
+                capped = commission_before_cap(
+                    b, b.agent_commission_base_amount, b.agent_commission_percentage, b.agent_commission_amount,
+                ) is not None
+                outstanding = earnings
+                commission_due = earnings if completed else Decimal(0)
+        yield b, capped, dict(amount=value, paid=paid, pending=pending, overdue=overdue,
+                      completed_value=value if completed else Decimal(0), partner_earnings=earnings,
+                      supplier_payable=earnings if completed and audience == "supplier" else Decimal(0),
+                      commission_earned=earnings if audience in ("affiliate", "agent") else Decimal(0),
+                      commission_paid=commission_paid, commission_outstanding=outstanding,
+                      commission_overdue=commission_due, tourvaa_revenue=revenue)
+
+
+def _audience_rows(db, audience: str, entity_id: int | None, params: dict, actor: User, currency="USD") -> list[dict]:
+    _require_audience_admin(actor)
+    bookings = _report_bookings(db, audience, entity_id, params)
+    model, field = AUDIENCES[audience]
+    query = db.query(model)
+    if audience in ("supplier", "agent"):
+        query = query.options(joinedload(model.user))
+    if entity_id:
+        query = query.filter(model.id == entity_id)
+    elif params["start"] or params["end"]:
+        query = query.filter(model.id.in_({getattr(b, f"{audience}_id") for b in bookings}))
+    rows = {}
+    for item in query.order_by(model.id):
+        contact = item.user if audience in ("agent", "supplier") else item
+        rows[item.id] = {
+            f"{audience}_id": item.id, f"{audience}_name": getattr(item, field),
+            "code": getattr(item, f"{audience}_code"), "email": getattr(contact, "email", None),
+            "phone": getattr(contact, "mobile_number", None) or getattr(contact, "phone", None),
+            "status": "blocked" if getattr(item, "is_blocked", False) else item.status,
+            "approval_status": getattr(item, "approval_status", None) or ("verified" if getattr(item, "email_verified", False) else "unverified"),
+            "joined_at": item.created_at, "bookings": 0, "completed_bookings": 0,
+            **dict.fromkeys(("amount", "paid", "pending", "overdue", "completed_value", "partner_earnings",
+                            "supplier_payable", "commission_earned", "commission_paid", "commission_outstanding",
+                            "commission_overdue", "tourvaa_revenue"), Decimal(0)),
+        }
+    for b, _, values in _report_values(db, audience, bookings, currency):
+        row = rows.get(getattr(b, f"{audience}_id"))
+        if not row:
+            continue
+        row["bookings"] += 1
+        row["completed_bookings"] += int(b.booking_status == "completed")
+        for key, value in values.items():
+            row[key] += value
+    return [{k: _money(v) if isinstance(v, Decimal) else v for k, v in row.items()} for row in rows.values()]
+
+
+@router.get("/suppliers")
+def supplier_report(params: dict = Depends(_period_params), db: Session = Depends(get_db),
+                    current_user: User = Depends(require_any_permission("reports.view", "reports.supplier", "reports.admin"))):
+    return {"status": "success", "data": _audience_rows(db, "supplier", None, params, current_user)}
 
 
 @router.get("/agents")
-def agent_report(params: dict = Depends(_period_params), db: Session = Depends(get_db), current_user: User = Depends(require_any_permission("reports.view", "reports.agent", "reports.admin"))):
-    _require_admin_report(current_user)
-    query = db.query(Agent.id, Agent.agent_name, Booking.id, Booking.currency, Booking.final_amount).join(Booking, Booking.agent_id == Agent.id, isouter=True)
-    query = _apply_range(query, Booking.created_at, params["start"], params["end"])
-    agg: dict[int, dict] = {}
-    for aid, name, booking_id, currency, amount in query.all():
-        bucket = agg.setdefault(aid, {
-            "name": name,
-            "count": 0,
-            "amount": 0.0,
-            "commission_earned": 0.0,
-            "commission_paid": 0.0,
-            "commission_outstanding": 0.0,
-        })
-        if booking_id is not None:
-            bucket["count"] += 1
-            bucket["amount"] += _amount_to_usd(amount, currency)
-
-    # The ledger is the source of truth for the commission promised to, paid
-    # to, and still owed to an agent.  Keep its period aligned to the booking
-    # report so the booking and commission figures always describe the same
-    # set of bookings.  A reversed ledger row is retained for audit history,
-    # but no longer represents earned/outstanding commission.
-    ledger_query = db.query(
-        AgentLedger.agent_id,
-        AgentLedger.currency,
-        AgentLedger.commission_amount,
-        AgentLedger.amount_paid,
-        AgentLedger.amount_pending,
-        AgentLedger.status,
-    ).join(Booking, AgentLedger.booking_id == Booking.id)
-    ledger_query = _apply_range(ledger_query, Booking.created_at, params["start"], params["end"])
-    for aid, currency, commission, paid, outstanding, status in ledger_query.all():
-        bucket = agg.setdefault(aid, {
-            "name": None,
-            "count": 0,
-            "amount": 0.0,
-            "commission_earned": 0.0,
-            "commission_paid": 0.0,
-            "commission_outstanding": 0.0,
-        })
-        if status != "refunded":
-            bucket["commission_earned"] += _amount_to_usd(commission, currency)
-        bucket["commission_paid"] += _amount_to_usd(paid, currency)
-        bucket["commission_outstanding"] += _amount_to_usd(outstanding, currency)
-
-    return {
-        "status": "success",
-        "data": [
-            {
-                "agent_id": aid,
-                "agent_name": v["name"] or f"Agent #{aid}",
-                "bookings": v["count"],
-                "amount": _money(v["amount"]),
-                "commission_earned": _money(v["commission_earned"]),
-                "commission_paid": _money(v["commission_paid"]),
-                "commission_outstanding": _money(v["commission_outstanding"]),
-            }
-            for aid, v in agg.items()
-        ],
-    }
+def agent_report(params: dict = Depends(_period_params), db: Session = Depends(get_db),
+                 current_user: User = Depends(require_any_permission("reports.view", "reports.agent", "reports.admin"))):
+    return {"status": "success", "data": _audience_rows(db, "agent", None, params, current_user)}
 
 
 @router.get("/customers")
-def customer_report(params: dict = Depends(_period_params), db: Session = Depends(get_db), current_user: User = Depends(require_any_permission("reports.view", "reports.admin"))):
-    _require_admin_report(current_user)
-    query = db.query(Customer.id, Customer.full_name, Booking.id, Booking.currency, Booking.final_amount, Booking.amount_pending).join(Booking, Booking.customer_id == Customer.id, isouter=True)
-    query = _apply_range(query, Booking.created_at, params["start"], params["end"])
-    agg: dict[int, dict] = {}
-    for cid, name, booking_id, currency, amount, pending in query.all():
-        bucket = agg.setdefault(cid, {"name": name, "count": 0, "amount": 0.0, "pending": 0.0})
-        if booking_id is not None:
-            bucket["count"] += 1
-            bucket["amount"] += _amount_to_usd(amount, currency)
-            bucket["pending"] += _amount_to_usd(pending, currency)
-    return {"status": "success", "data": [{"customer_id": cid, "customer_name": v["name"], "bookings": v["count"], "amount": _money(v["amount"]), "pending": _money(v["pending"])} for cid, v in agg.items()]}
-
-
-def _audience_rows(db: Session, audience: str, entity_id: int | None, params: dict, actor: User) -> list[dict]:
-    if audience == "supplier":
-        rows = supplier_report(params=params, db=db, current_user=actor)["data"]
-        id_key = "supplier_id"
-    elif audience == "agent":
-        rows = agent_report(params=params, db=db, current_user=actor)["data"]
-        id_key = "agent_id"
-    elif audience == "customer":
-        rows = customer_report(params=params, db=db, current_user=actor)["data"]
-        id_key = "customer_id"
-    else:
-        raise HTTPException(status_code=400, detail="audience must be supplier, agent, or customer")
-    rows = [row for row in rows if entity_id is None or row[id_key] == entity_id]
-    ids = [row[id_key] for row in rows]
-    if not ids:
-        return rows
-
-    if audience == "supplier":
-        entities = db.query(Supplier).options(joinedload(Supplier.user)).filter(Supplier.id.in_(ids)).all()
-        details = {
-            row.id: {
-                "code": row.supplier_code,
-                "email": row.user.email if row.user else None,
-                "phone": (row.user.mobile_number or row.user.phone) if row.user else None,
-                "status": row.status,
-                "approval_status": row.approval_status,
-                "joined_at": row.created_at,
-            }
-            for row in entities
-        }
-    elif audience == "agent":
-        entities = db.query(Agent).options(joinedload(Agent.user)).filter(Agent.id.in_(ids)).all()
-        details = {
-            row.id: {
-                "code": row.agent_code,
-                "email": row.user.email if row.user else None,
-                "phone": (row.user.mobile_number or row.user.phone) if row.user else None,
-                "status": row.status,
-                "approval_status": row.approval_status,
-                "joined_at": row.created_at,
-            }
-            for row in entities
-        }
-    else:
-        entities = db.query(Customer).filter(Customer.id.in_(ids)).all()
-        details = {
-            row.id: {
-                "code": row.customer_code,
-                "email": row.email,
-                "phone": f"{row.phone_country_code} {row.phone}".strip(),
-                "status": "blocked" if row.is_blocked else row.status,
-                "approval_status": "verified" if row.email_verified else "unverified",
-                "joined_at": row.created_at,
-            }
-            for row in entities
-        }
-
-    for row in rows:
-        row.update(details.get(row[id_key], {}))
-    return rows
+def customer_report(params: dict = Depends(_period_params), db: Session = Depends(get_db),
+                    current_user: User = Depends(require_any_permission("reports.view", "reports.admin"))):
+    return {"status": "success", "data": _audience_rows(db, "customer", None, params, current_user)}
 
 
 @router.get("/audience-options")
@@ -476,15 +522,17 @@ def audience_options(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_permission("reports.view", "reports.admin")),
 ):
-    _require_admin_report(current_user)
+    _require_audience_admin(current_user)
     if audience == "supplier":
         rows = db.query(Supplier.id, Supplier.supplier_name).order_by(Supplier.supplier_name.asc()).all()
     elif audience == "agent":
         rows = db.query(Agent.id, Agent.agent_name).order_by(Agent.agent_name.asc()).all()
+    elif audience == "affiliate":
+        rows = db.query(Affiliate.id, Affiliate.name).order_by(Affiliate.name.asc()).all()
     elif audience == "customer":
         rows = db.query(Customer.id, Customer.full_name).order_by(Customer.full_name.asc()).all()
     else:
-        raise HTTPException(status_code=400, detail="audience must be supplier, agent, or customer")
+        raise HTTPException(status_code=400, detail="Unknown report audience")
     return {"status": "success", "data": [{"id": row[0], "name": row[1] or f"{audience.title()} #{row[0]}"} for row in rows]}
 
 
@@ -495,11 +543,13 @@ def audience_report(
     params: dict = Depends(_period_params),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_permission("reports.view", "reports.admin")),
+    currency: str = "USD",
 ):
-    _require_admin_report(current_user)
+    currency = _report_currency(currency)
+    _require_audience_admin(current_user)
     if params["start"] and params["end"] and params["start"] > params["end"]:
         raise HTTPException(status_code=400, detail="Start date must be on or before end date")
-    rows = _audience_rows(db, audience, entity_id, params, current_user)
+    rows = _audience_rows(db, audience, entity_id, params, current_user, currency)
     return {"status": "success", "data": rows, "meta": {"audience": audience, "entity_id": entity_id, "scope": "selected" if entity_id else "all", "count": len(rows)}}
 
 
@@ -510,29 +560,20 @@ def audience_report_detail(
     params: dict = Depends(_period_params),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_permission("reports.view", "reports.admin")),
+    currency: str = "USD",
 ):
     """Return the booking-level evidence behind one audience report row."""
-    _require_admin_report(current_user)
-    if audience not in {"supplier", "agent", "customer"}:
-        raise HTTPException(status_code=400, detail="audience must be supplier, agent, or customer")
+    currency = _report_currency(currency)
+    _require_audience_admin(current_user)
+    if audience not in AUDIENCES:
+        raise HTTPException(status_code=400, detail="Unknown report audience")
     if params["start"] and params["end"] and params["start"] > params["end"]:
         raise HTTPException(status_code=400, detail="Start date must be on or before end date")
 
-    id_column = {
-        "supplier": Booking.supplier_id,
-        "agent": Booking.agent_id,
-        "customer": Booking.customer_id,
-    }[audience]
-    query = (
-        db.query(Booking)
-        .options(joinedload(Booking.customer))
-        .filter(id_column == entity_id)
-        .order_by(Booking.created_at.desc(), Booking.id.desc())
-    )
-    query = _apply_range(query, Booking.created_at, params["start"], params["end"])
-    bookings = query.all()
+    bookings = _report_bookings(db, audience, entity_id, params)
+    records = latest_records(db, audience, [b.id for b in bookings])
 
-    identity_rows = _audience_rows(db, audience, entity_id, params, current_user)
+    identity_rows = _audience_rows(db, audience, entity_id, params, current_user, currency)
     identity = identity_rows[0] if identity_rows else {f"{audience}_id": entity_id, f"{audience}_name": f"{audience.title()} #{entity_id}"}
     totals = {
         "bookings": len(bookings),
@@ -547,20 +588,12 @@ def audience_report_detail(
     payment_breakdown: dict[str, int] = {}
     detail_rows = []
 
-    for booking in bookings:
-        booking_value = _amount_to_usd(booking.final_amount, booking.currency)
-        paid = _amount_to_usd(booking.amount_paid, booking.currency)
-        pending = _amount_to_usd(booking.amount_pending, booking.currency)
-        if audience == "supplier":
-            partner_earnings = _amount_to_usd(booking.supplier_net_payable, booking.currency)
-        elif audience == "agent":
-            partner_earnings = _amount_to_usd(booking.agent_commission_amount, booking.currency)
-        else:
-            partner_earnings = paid
-        tourvaa_revenue = _amount_to_usd(
-            booking.tourvaa_net_revenue if booking.tourvaa_net_revenue is not None else booking.tourvaa_gross_revenue,
-            booking.currency,
-        )
+    for booking, capped, values in _report_values(db, audience, bookings, currency):
+        booking_value, paid, pending = values["amount"], values["paid"], values["pending"]
+        partner_earnings, tourvaa_revenue = values["partner_earnings"], values["tourvaa_revenue"]
+        record = records.get(booking.id)
+        if record and record["party_id"] != entity_id:
+            record = None
         travellers = int(booking.total_travellers or (booking.no_of_adults or 0) + (booking.no_of_children or 0) + (booking.no_of_infants or 0))
 
         totals["travellers"] += travellers
@@ -581,12 +614,12 @@ def audience_report_detail(
             "travellers": travellers,
             "booking_status": booking.booking_status,
             "payment_status": booking.payment_status,
-            "currency": booking.currency,
-            "booking_value": money_str(booking.final_amount),
-            "paid": money_str(booking.amount_paid),
-            "pending": money_str(booking.amount_pending),
-            "partner_earnings": money_str(booking.supplier_net_payable if audience == "supplier" else booking.agent_commission_amount if audience == "agent" else booking.amount_paid),
-            "tourvaa_revenue": money_str(booking.tourvaa_net_revenue if booking.tourvaa_net_revenue is not None else booking.tourvaa_gross_revenue),
+            "currency": currency,
+            "recorded_payment": record,
+            "commission_capped": capped,
+            "booking_value": money_str(booking_value), "paid": money_str(paid),
+            "pending": money_str(pending), "partner_earnings": money_str(partner_earnings),
+            "tourvaa_revenue": money_str(tourvaa_revenue),
         })
 
     return {
@@ -611,21 +644,30 @@ def audience_report_export(
     format: str = Query(default="xlsx", pattern="^(xlsx|pdf|csv)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_permission("reports.export", "reports.admin")),
+    currency: str = "USD",
 ):
-    _require_admin_report(current_user)
+    currency = _report_currency(currency)
+    _require_audience_admin(current_user)
     params = _period_params(period, start_date, end_date)
-    rows = _audience_rows(db, audience, entity_id, params, current_user)
+    rows = _audience_rows(db, audience, entity_id, params, current_user, currency)
     columns = [
         (f"{audience.title()} ID", f"{audience}_id"), ("Code", "code"),
         ("Name", f"{audience}_name"), ("Email", "email"), ("Phone", "phone"),
         ("Status", "status"), ("Approval", "approval_status"), ("Joined", "joined_at"),
         ("Bookings", "bookings"), ("Booking Value (USD)", "amount"),
     ]
-    if audience == "agent":
-        columns += [("Commission Earned (USD)", "commission_earned"), ("Commission Paid (USD)", "commission_paid"), ("Commission Outstanding (USD)", "commission_outstanding")]
+    if audience == "supplier":
+        columns += [("Completed bookings", "completed_bookings"), ("Net earnings (USD)", "partner_earnings"),
+                    ("Completed value (USD)", "completed_value"), ("Supplier net payable (USD)", "supplier_payable")]
+    if audience in ("agent", "affiliate", "customer"):
+        columns += [("Paid (USD)", "paid"), ("Overdue (USD)", "overdue")]
+    if audience in ("agent", "affiliate"):
+        columns += [("Commission earned (USD)", "commission_earned"), ("Commission paid (USD)", "commission_paid"),
+                    ("Commission outstanding (USD)", "commission_outstanding"), ("Commission overdue (USD)", "commission_overdue")]
     elif audience == "customer":
         columns += [("Pending (USD)", "pending")]
 
+    columns = [(label.replace("(USD)", f"({currency})"), key) for label, key in columns]
     total_bookings = sum(int(row.get("bookings") or 0) for row in rows)
     total_value = sum(Decimal(str(row.get("amount") or 0)) for row in rows)
     scope = rows[0].get(f"{audience}_name") if entity_id and rows else f"All {audience.title()}s"
@@ -634,7 +676,7 @@ def audience_report_export(
         ("Scope", scope or f"{audience.title()} #{entity_id}"),
         ("Period", f"{start_date or 'All time'} to {end_date or 'Present'}"),
         ("Records", len(rows)), ("Total bookings", total_bookings),
-        ("Total booking value", f"USD {total_value:,.2f}"),
+        ("Total booking value", f"{currency} {total_value:,.2f}"),
         ("Generated", utcnow().strftime("%d %b %Y, %H:%M UTC")),
     ]
     basename = f"{audience}-report-{start_date or 'all'}-{end_date or 'all'}"

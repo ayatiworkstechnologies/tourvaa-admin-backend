@@ -74,6 +74,8 @@ def _invoice_due_date(booking: Booking, requested=None):
     for the same function."""
     if requested:
         return requested
+    if booking.booking_source == "agent" and booking.payment_due_date:
+        return booking.payment_due_date
     return booking.tour_start_date
 
 
@@ -235,7 +237,7 @@ def _document_snapshot(db: Session, booking: Booking, payment: Payment | None, b
             "adult_count": int(booking.adults_count or booking.no_of_adults or 0),
             "child_count": int(booking.children_count or booking.no_of_children or 0),
             "lead_traveller": next((t.full_name or f"{t.first_name} {t.last_name}".strip() for t in (booking.travellers or []) if t.is_primary_contact), _traveller_names(booking)),
-            "pickup": next((t.pickup_location for t in (booking.travellers or []) if t.pickup_location), None) or booking.pickup_location or (booking.tour.start_time if booking.tour else ""),
+            "pickup": next((t.pickup_location for t in (booking.travellers or []) if t.pickup_location), ""),
             "booking_status": booking.booking_status,
             "payment_status": booking.payment_status,
             "total": str(booking_total),
@@ -339,7 +341,7 @@ def _support_contact(inv: Invoice) -> tuple[str, str]:
     return email or "support@tourvaa.com", host or "www.tourvaa.com"
 
 
-def _invoice_template_copy(inv: Invoice) -> dict[str, str]:
+def _invoice_template_copy(inv: Invoice | Booking) -> dict[str, str]:
     """Load admin-editable copy for the fixed, compliant invoice layout."""
     from sqlalchemy.orm import object_session
     from sqlalchemy.orm.exc import UnmappedInstanceError
@@ -696,12 +698,20 @@ def generate_invoice(db: Session, data: InvoiceGenerateRequest, actor: User | No
 
 def regenerate_invoice_pdf(db: Session, invoice_id: int, actor: User | None, request: Request | None = None):
     inv = get_invoice(db, invoice_id, actor)
+    pdf_path = get_private_docs_root().joinpath("invoices", f"{inv.invoice_number}.pdf")
+    _render_issued_invoice(db, inv, pdf_path)
+    inv.pdf_path = f"/private-docs/invoices/{inv.invoice_number}.pdf"
+    log_audit(db, actor=actor, action="regenerate_invoice_pdf", entity_type="invoice", entity_id=inv.id, request=request)
+    db.commit()
+    db.refresh(inv)
+    return serialize_invoice(inv, detail=True)
+
+
+def _render_issued_invoice(db: Session, inv: Invoice, pdf_path):
+    """Render the existing invoice without issuing another invoice or sending mail."""
     booking = inv.booking
     if not booking:
         raise HTTPException(status_code=400, detail="Invoice has no associated booking")
-    storage = get_private_docs_root().joinpath("invoices")
-    storage.mkdir(parents=True, exist_ok=True)
-    pdf_path = storage.joinpath(f"{inv.invoice_number}.pdf")
     payment = db.query(Payment).filter(Payment.id == inv.payment_id).first() if inv.payment_id else None
     invoice_data = _build_invoice_pdf_data(
         inv, booking, payment,
@@ -709,11 +719,6 @@ def regenerate_invoice_pdf(db: Session, invoice_id: int, actor: User | None, req
     )
     from app.utils.invoices_pdf import generate_pdf
     generate_pdf(pdf_path, invoice_data)
-    inv.pdf_path = f"/private-docs/invoices/{inv.invoice_number}.pdf"
-    log_audit(db, actor=actor, action="regenerate_invoice_pdf", entity_type="invoice", entity_id=inv.id, request=request)
-    db.commit()
-    db.refresh(inv)
-    return serialize_invoice(inv, detail=True)
 
 
 def download_invoice_pdf(db: Session, invoice_id: int, actor: User | None = None) -> tuple[str, str]:
@@ -735,8 +740,8 @@ def download_invoice_pdf(db: Session, invoice_id: int, actor: User | None = None
         # or an old host cleanup must not leave a valid invoice permanently
         # downloadable only after an administrator manually repairs it.
         logger.warning("Invoice PDF is missing; regenerating invoice_id=%s", invoice_id)
-        regenerated = regenerate_invoice_pdf(db, invoice_id, actor)
-        fs_path = resolve_private_docs_path(regenerated.pdf_path, "/private-docs/")
+        regenerate_invoice_pdf(db, invoice_id, actor)
+        fs_path = resolve_private_docs_path(inv.pdf_path, "/private-docs/")
         if not _valid_pdf(fs_path):
             raise HTTPException(status_code=404, detail="PDF file could not be regenerated on server")
     return str(fs_path), f"{inv.invoice_number}.pdf"

@@ -28,6 +28,7 @@ from app.schemas.website_cms import (
 # The only keys HomepageContentBlock rows may use - keeps the generic
 # key/JSON store from accumulating arbitrary, unrendered keys over time.
 ALLOWED_CONTENT_BLOCK_KEYS = {
+    "tour_deals_page", "contact_page_form",
     "hero_extras", "about_section", "blog_teaser", "airport_transfer", "popular_searches",
     "travel_support", "newsletter_banner", "top_deals_section",
     "trending_section", "favourite_countries_section", "social_links",
@@ -691,14 +692,57 @@ def home_section_taxonomy_slugs(data, kind):
 
 
 HELP_CENTRE_PAGE_BLOCKS = {"help_centre_page_hero", "help_centre_page_sections"}
+DRAFT_PAGE_BLOCKS = HELP_CENTRE_PAGE_BLOCKS | {"tour_deals_page"}
+
+
+def _contact_inquiry(db, payload: ContentBlockPayload | None = None):
+    """Expose a single editor while preserving both public block keys and their versions."""
+    keys = ("contact_page_channels", "contact_page_form")
+    query = db.query(HomepageContentBlock).filter(HomepageContentBlock.key.in_(keys)).order_by(HomepageContentBlock.key)
+    if payload is not None:
+        query = query.with_for_update()
+    blocks = {row.key: row for row in query.all()}
+    # Each version only increases, so a change to either invalidates the combined snapshot.
+    version = sum(row.version for row in blocks.values())
+    if payload is not None:
+        if payload.expected_version != version:
+            raise HTTPException(409, "Contact details or the message form changed. Refresh before saving.")
+        parts = {key: dict(blocks[key].data) if key in blocks else {} for key in keys}
+        for name, value in payload.data.items():
+            if name.startswith("form_"):
+                parts[keys[1]][name.removeprefix("form_")] = value
+            else:
+                parts[keys[0]][name] = value
+        _validate_contact_email(parts[keys[0]])
+        for key, values in parts.items():
+            if key not in blocks:
+                blocks[key] = HomepageContentBlock(key=key, data=values, version=1)
+                db.add(blocks[key])
+            elif values != blocks[key].data:
+                blocks[key].data = values
+                blocks[key].version += 1
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(409, "Contact details changed. Refresh before saving.") from exc
+    channels, form = (_s_content_block(blocks.get(key), key) for key in keys)
+    return {
+        "key": "contact_page_inquiry",
+        "version": channels["version"] + form["version"],
+        "data": {**channels["data"], **{"form_" + k: v for k, v in form["data"].items()}},
+        "updated_at": max((row.updated_at for row in blocks.values() if row.updated_at), default=None),
+    }
 
 
 def get_content_block(db, key: str):
+    if key == "contact_page_inquiry":
+        return _contact_inquiry(db)
     if not _is_allowed_content_block_key(key):
         raise HTTPException(status_code=404, detail="Unknown content block")
     obj = db.query(HomepageContentBlock).filter(HomepageContentBlock.key == key).first()
     result = _s_content_block(obj, key)
-    if key in HELP_CENTRE_PAGE_BLOCKS:
+    if key in DRAFT_PAGE_BLOCKS:
         result["data"] = result["data"].get("published", {})
     if key == "popular_searches" and obj is not None:
         result["data"] = {**obj.data, "entries": _popular_search_entries(db, obj.data)}
@@ -780,7 +824,7 @@ def _validate_contact_offices(data: dict) -> None:
 
 
 def get_help_centre_draft(db, key: str):
-    if key not in HELP_CENTRE_PAGE_BLOCKS:
+    if key not in DRAFT_PAGE_BLOCKS:
         raise HTTPException(status_code=404, detail="Unknown Help Centre block")
     row = db.query(HomepageContentBlock).filter_by(key=key).first()
     result = _s_content_block(row, key)
@@ -789,12 +833,12 @@ def get_help_centre_draft(db, key: str):
 
 
 def write_help_centre_draft(db, key: str, payload: ContentBlockPayload, *, publish=False):
-    if key not in HELP_CENTRE_PAGE_BLOCKS:
+    if key not in DRAFT_PAGE_BLOCKS:
         raise HTTPException(status_code=404, detail="Unknown Help Centre block")
     row = db.query(HomepageContentBlock).filter_by(key=key).with_for_update().first()
     current = _s_content_block(row, key)
     if payload.expected_version != current["version"]:
-        raise HTTPException(status_code=409, detail="Reload the Help Centre editor before saving or publishing")
+        raise HTTPException(status_code=409, detail="Reload the page editor before saving or publishing")
     stored = current["data"]
     if publish:
         if "draft" not in stored:
@@ -802,7 +846,11 @@ def write_help_centre_draft(db, key: str, payload: ContentBlockPayload, *, publi
         data = {**stored, "published": stored["draft"]}
     else:
         draft = payload.data
-        if key == "help_centre_page_hero":
+        if key == "tour_deals_page":
+            valid = set(draft) <= {"title", "subtitle", "section_title", "notice", "button"} and all(
+                isinstance(value, str) for value in draft.values()
+            )
+        elif key == "help_centre_page_hero":
             valid = set(draft) == {"title", "subtitle"} and all(isinstance(value, str) for value in draft.values())
         else:
             items = draft.get("items")
@@ -812,7 +860,7 @@ def write_help_centre_draft(db, key: str, payload: ContentBlockPayload, *, publi
                 for item in items
             )
         if not valid:
-            raise HTTPException(status_code=422, detail="Invalid Help Centre content")
+            raise HTTPException(status_code=422, detail="Invalid page content")
         data = {**stored, "draft": draft}
     if row is None:
         row = HomepageContentBlock(key=key, data=data, version=1)
@@ -824,13 +872,26 @@ def write_help_centre_draft(db, key: str, payload: ContentBlockPayload, *, publi
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Reload the Help Centre editor before saving or publishing") from exc
+        raise HTTPException(status_code=409, detail="Reload the page editor before saving or publishing") from exc
     db.refresh(row)
     return {**_s_content_block(row, key), "data": data["draft"]}
 
 
+def _validate_contact_email(values: dict):
+    if "contact_email" in values:
+        contact_email = values["contact_email"]
+        if not isinstance(contact_email, str):
+            raise HTTPException(status_code=422, detail="Contact email must be a valid email address")
+        contact_email = contact_email.strip()
+        if contact_email and not re.fullmatch(r"\S+@\S+\.\S+", contact_email):
+            raise HTTPException(status_code=422, detail="Contact email must be a valid email address")
+        values["contact_email"] = contact_email
+
+
 def upsert_content_block(db, key: str, data: ContentBlockPayload):
-    if key in HELP_CENTRE_PAGE_BLOCKS or not _is_allowed_content_block_key(key):
+    if key == "contact_page_inquiry":
+        return _contact_inquiry(db, data)
+    if key in DRAFT_PAGE_BLOCKS or not _is_allowed_content_block_key(key):
         raise HTTPException(status_code=404, detail="Unknown content block")
     if key == "popular_searches":
         _popular_search_entries(db, data.data, validate=True)
@@ -841,14 +902,8 @@ def upsert_content_block(db, key: str, data: ContentBlockPayload):
                 rows = db.query(model.slug).filter(model.slug.in_(slugs)).order_by(model.id).with_for_update().all()
                 if {row[0] for row in rows} != slugs:
                     raise HTTPException(status_code=422, detail=f"A homepage section references a {kind} that no longer exists")
-    if key == "contact_page_channels" and "contact_email" in data.data:
-        contact_email = data.data["contact_email"]
-        if not isinstance(contact_email, str):
-            raise HTTPException(status_code=422, detail="Contact email must be a valid email address")
-        contact_email = contact_email.strip()
-        if contact_email and not re.fullmatch(r"\S+@\S+\.\S+", contact_email):
-            raise HTTPException(status_code=422, detail="Contact email must be a valid email address")
-        data.data["contact_email"] = contact_email
+    if key == "contact_page_channels":
+        _validate_contact_email(data.data)
     limit = CONTENT_BLOCK_RECORD_LIMITS.get(key)
     if limit:
         field, maximum = limit

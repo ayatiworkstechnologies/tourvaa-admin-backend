@@ -45,7 +45,12 @@ def my_affiliate(db: Session = Depends(get_db), current_user: User = Depends(get
     affiliate = db.query(Affiliate).filter(Affiliate.user_id == current_user.id).first()
     if not affiliate:
         raise HTTPException(status_code=404, detail="Affiliate profile not found")
-    return {"status": "success", "data": serialize_affiliate(affiliate, mask_bank_details=True)}
+    from app.models.audit import AuditLog
+    data = serialize_affiliate(affiliate, mask_bank_details=True)
+    data["verification_submitted"] = affiliate.approval_status == "pending" and db.query(AuditLog.id).filter_by(
+        entity_type="affiliate", entity_id=affiliate.id, action="submit_affiliate_verification"
+    ).first() is not None
+    return {"status": "success", "data": data}
 
 
 @router.post("/me/accept-commission")
@@ -134,43 +139,25 @@ def affiliate_commission_calculator(
     db: Session = Depends(get_db),
     _=Depends(require_any_permission("affiliates.view")),
 ):
-    """Read-only preview of what Tourvaa would pay this affiliate on a
-    booking of the given amount, using the same rule-resolution hierarchy
-    (link -> affiliate+tour -> affiliate -> tour -> category -> global
-    default) as a real conversion - see
-    services.affiliate_commission.resolve_affiliate_commission_rule. Does
-    not account for a link-level override, since this preview has no
-    specific link."""
+    """Preview the same approved ID percentage or fixed agreement as a conversion."""
     from app.utils.money import money
     from app.models.cms import Tour
-    from app.services.affiliate_commission import resolve_affiliate_commission_rule
+    from app.services.affiliate_commission import compute_commission
 
     affiliate = get_affiliate(db, affiliate_id)
     eligible_amount = money(amount)
-    tour = db.query(Tour).filter(Tour.id == tour_id).first() if tour_id else None
-    rule = resolve_affiliate_commission_rule(
-        db,
-        affiliate_id=affiliate.id,
-        tour_id=tour_id,
-        category_id=tour.category_id if tour else None,
-    )
-    if rule:
-        commission_type = rule.commission_type
-        percentage = money(rule.percentage or 0)
-        fixed_amount = money(rule.fixed_amount or 0)
-    else:
-        commission_type = "percentage"
-        percentage = money(affiliate.commission_percentage or 0)
-        fixed_amount = money(0)
-    commission_amount = fixed_amount if commission_type == "fixed" else money(eligible_amount * percentage / money(100))
+    tour = db.get(Tour, tour_id) if tour_id else None
+    calc = compute_commission(db, affiliate=affiliate, eligible_amount=eligible_amount,
+                              tour_id=tour_id, category_id=tour.category_id if tour else None)
     return {
         "status": "success",
         "data": {
             "gross_amount": str(eligible_amount),
-            "commission_type": commission_type,
-            "commission_percentage": str(percentage) if commission_type == "percentage" else None,
-            "commission_amount": str(commission_amount),
-            "matched_rule_id": rule.id if rule else None,
+            "commission_type": calc["commission_type"],
+            "commission_percentage": str(calc["commission_percentage"]) if calc["commission_type"] == "percentage" else None,
+            "commission_amount": str(calc["commission_amount"]),
+            "amount_after_commission": str(max(money(0), eligible_amount - calc["commission_amount"])),
+            "matched_rule_id": calc["commission_rule_id"],
         },
     }
 

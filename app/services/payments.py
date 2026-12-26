@@ -294,6 +294,14 @@ def _sync_booking_payment_fields(db: Session, booking: Booking) -> None:
     next_status = _status_after_payment_sync(booking, booking.payment_status)
     if next_status:
         booking.booking_status = next_status
+    if (booking.agent_id or booking.affiliate_ref_code) and (captured or refunded):
+        # Isolate legacy commission data problems from the payment itself.
+        from app.services.bookings import sync_partner_commissions
+        try:
+            with db.begin_nested():
+                sync_partner_commissions(db, booking)
+        except Exception:
+            logger.exception("Commission reconciliation failed for booking %s", booking.id)
     # A successful customer payment is already a real attributed conversion,
     # even while the booking waits for supplier acceptance. Record it now as
     # pending so it appears in the affiliate portal; payout eligibility still

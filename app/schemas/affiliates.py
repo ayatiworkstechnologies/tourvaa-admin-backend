@@ -65,6 +65,14 @@ class AffiliateInvoicingUpdate(BaseModel):
     email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=30)
     preferred_payment_method: str | None = Field(default=None, max_length=30)
+
+    @field_validator("preferred_payment_method")
+    @classmethod
+    def reject_paypal(cls, value):
+        if value and value.strip().lower() == "paypal":
+            raise ValueError("Select bank transfer for affiliate payouts.")
+        return value
+
     account_name: str | None = Field(default=None, max_length=150)
     account_number: str | None = Field(default=None, max_length=100)
     bank_name: str | None = Field(default=None, max_length=150)

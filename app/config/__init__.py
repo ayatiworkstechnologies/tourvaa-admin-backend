@@ -229,10 +229,13 @@ def get_storage_root() -> Path:
 
 def get_private_docs_root() -> Path:
     """Private document storage - outside the public /storage static-files mount."""
-    configured = Path(settings.PRIVATE_DOCS_ROOT.strip()) if settings.PRIVATE_DOCS_ROOT.strip() else None
-    if configured:
-        if not configured.is_absolute():
-            configured = Path(__file__).resolve().parents[2] / configured
-        return configured
-    return get_storage_root().parent / "private-docs"
+    public = get_storage_root()
+    configured = settings.PRIVATE_DOCS_ROOT.strip()
+    private = Path(configured) if configured else public.parent / "private-docs"
+    if not private.is_absolute():
+        private = Path(__file__).resolve().parents[2] / private
+    public, private = public.resolve(), private.resolve()
+    if private.is_relative_to(public) or public.is_relative_to(private):
+        raise ValueError("PRIVATE_DOCS_ROOT and STORAGE_ROOT must be separate, non-overlapping directories")
+    return private
 

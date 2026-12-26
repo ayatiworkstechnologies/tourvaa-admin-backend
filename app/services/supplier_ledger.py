@@ -487,7 +487,7 @@ def mark_payout_paid(db: Session, payout_id: int, data: SupplierPayoutMarkPaid, 
         db.commit()
 
     _email_payout_event(db, payout, event="supplier_settlement_paid", title="Supplier payout processed", detail=f"Your payout of {payout.currency} {payout.total_amount} has been processed. Reference: {payout.reference_number or 'N/A'}.")
-    log_audit(db, actor=actor, action="mark_payout_paid", entity_type="supplier_payout", entity_id=payout_id, old_values={"status": "pending"}, new_values={"status": "paid"}, request=request)
+    log_audit(db, actor=actor, action="mark_payout_paid", entity_type="supplier_payout", entity_id=payout_id, old_values={"status": "approved"}, new_values={"status": "paid"}, request=request)
     db.commit()
     return _serialize_payout(payout)
 

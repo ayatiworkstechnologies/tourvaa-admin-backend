@@ -1,7 +1,7 @@
 from datetime import timedelta
 import hashlib
 import secrets
-from jose import ExpiredSignatureError, JWTError, jwt
+import jwt
 from fastapi import HTTPException
 from passlib.context import CryptContext
 from app.config import settings
@@ -67,13 +67,14 @@ def decode_auth_token(token: str) -> dict:
                 token,
                 settings.get_auth_secret(auth_domain),
                 algorithms=[settings.JWT_ALGORITHM],
+                options={"require": ["exp", "auth_domain", "portal", "token_type"]},
             )
-            if payload.get("auth_domain") != auth_domain:
+            if payload["auth_domain"] != auth_domain or get_auth_domain_for_portal(payload["portal"]) != auth_domain:
                 raise HTTPException(status_code=401, detail="Invalid token domain")
             return payload
-        except ExpiredSignatureError:
+        except jwt.ExpiredSignatureError:
             expired = True
-        except JWTError:
+        except jwt.PyJWTError:
             continue
     if expired:
         raise HTTPException(status_code=401, detail="Token has expired")

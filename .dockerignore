@@ -1,6 +1,16 @@
 .git
 .github
 .pytest_cache
+.pytest_tmp
+test-tmp-*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.env
+**/.env.*
+**/*.sqlite*
+**/*.db
 __pycache__
 *.py[cod]
 *.log

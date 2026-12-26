@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
-from app.models.cms import City, Country, Tour, TourCategory, TourSubcategory
+from app.models.cms import City, Country, Currency, Tour, TourCategory, TourSubcategory
 from app.models.website_cms import CountryPage
 from app.models.cancellations import RefundRule
 from app.models.public_leads import ContactMessage, NewsletterSubscriber
@@ -1102,9 +1102,13 @@ def public_subcategories(db: Session = Depends(get_db), category: str = Query(de
 def public_countries(
     include_inactive: bool = Query(default=False),
     db: Session = Depends(get_db),
+    currency_selector: bool = False,
 ):
     countries_query = db.query(Country)
-    if not include_inactive:
+    if currency_selector:
+        enabled = db.query(Currency.code).filter(Currency.status == "active")
+        countries_query = countries_query.filter(Country.status == "active", Country.currency_code.in_(enabled))
+    elif not include_inactive:
         countries_query = countries_query.filter(Country.status == "active")
     countries = countries_query.order_by(Country.country_name.asc()).all()
     counts = dict(

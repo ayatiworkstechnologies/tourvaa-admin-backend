@@ -198,6 +198,7 @@ def my_commission_calculator(
             "discount_type": agent.discount_type,
             "discount_value": str(agent.discount_value) if agent.discount_value is not None else None,
             "commission_amount": str(commission),
+            "amount_after_commission": str(max(money(0), gross - commission)),
         },
     }
 

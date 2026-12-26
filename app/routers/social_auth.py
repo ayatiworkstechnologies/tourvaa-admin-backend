@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from jose import JWTError, jwk, jwt
+import jwt
 from sqlalchemy.orm import Session
 
 from app.auth.security import create_token, decode_auth_token
@@ -137,11 +137,16 @@ async def _apple_identity(row: ApiSetting, code: str, callback: str) -> dict:
     key_data = next((item for item in keys.json().get("keys", []) if item.get("kid") == header.get("kid")), None)
     if not key_data:
         raise HTTPException(status_code=401, detail="Apple signing key was not found")
-    public_key = jwk.construct(key_data, "RS256").to_pem().decode()
     try:
-        identity = jwt.decode(id_token, public_key, algorithms=["RS256"], audience=client_id, issuer="https://appleid.apple.com")
-    except JWTError as exc:
+        public_key = jwt.PyJWK.from_dict(key_data, algorithm="RS256").key
+        identity = jwt.decode(
+            id_token, public_key, algorithms=["RS256"], audience=client_id,
+            issuer="https://appleid.apple.com", options={"require": ["exp", "sub"]},
+        )
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=401, detail="Apple identity verification failed") from exc
+    if identity.get("email_verified") not in (True, "true"):
+        raise HTTPException(status_code=403, detail="Apple did not verify the email address")
     if not identity.get("email"):
         raise HTTPException(status_code=403, detail="Apple did not provide an email address")
     return {"email": identity["email"], "name": None, "picture": None, "email_verified": True}
@@ -187,7 +192,7 @@ async def social_auth_callback(provider: str, request: Request, db: Session = De
         response = _frontend_redirect(destination)
         _set_auth_cookies(response, result, expose_access_token=False)
         return response
-    except JWTError:
+    except jwt.PyJWTError:
         return _frontend_redirect(oauth_error=f"{provider}_invalid_state")
     except (HTTPException, httpx.HTTPError) as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else f"{provider.title()} authentication failed"

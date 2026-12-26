@@ -5,6 +5,7 @@ so the server starts even without reportlab installed.
 """
 
 import logging
+import re
 from html import escape
 from pathlib import Path
 
@@ -23,9 +24,6 @@ try:
     REPORTLAB_AVAILABLE = True
 
     # ReportLab color constants
-    NAVY_HEADER = colors.HexColor("#0B263D")
-    TEAL_BRAND = colors.HexColor("#07566A")
-    ACCENT_TEAL = colors.HexColor("#159C96")
     RED_ACCENT = colors.HexColor("#C62828")
     INK = colors.HexColor("#1F2937")
     MUTED = colors.HexColor("#4B5563")
@@ -176,12 +174,25 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         "=" * 64,
         "Thank you for choosing Tourvaa.",
     ]
+    if confirmation and inv.get("invoice_footer_legal"):
+        lines.append(inv["invoice_footer_legal"])
     write_text_pdf(path, lines)
 
 
 def _reportlab_pdf(path: Path, data: dict) -> None:
     inv = data
     confirmation = bool(inv.get("is_booking_confirmation"))
+    agent_invoice = bool(inv.get("is_booking_invoice") and inv.get("is_agent"))
+    use_template_colors = confirmation or agent_invoice
+
+    # Keep document colours local to this render. Only validated hex values enter PDF markup.
+    def template_hex(key: str, default: str) -> str:
+        value = str(inv.get(key) or "").strip()
+        return value if use_template_colors and re.fullmatch(r"#[0-9a-fA-F]{6}", value) else default
+
+    header_color = colors.HexColor(template_hex("invoice_header_color", "#0B263D"))
+    primary_hex = template_hex("invoice_primary_color", "#07566A")
+    accent_color = colors.HexColor(template_hex("invoice_accent_color", "#159C96")) if use_template_colors else LINE
 
     # 1. Resolve document classification & labels according to the 4 approved template types:
     is_agent = bool(inv.get("is_agent"))
@@ -259,7 +270,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
         fontSize=18,
-        textColor=NAVY_HEADER,
+        textColor=header_color,
         alignment=TA_RIGHT,
         leading=22,
     )
@@ -268,7 +279,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
         fontSize=13,
-        textColor=NAVY_HEADER,
+        textColor=header_color,
         leading=16,
     )
     doc_header_meta_style = ParagraphStyle(
@@ -284,7 +295,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
         fontSize=9.5,
-        textColor=NAVY_HEADER,
+        textColor=header_color,
         leading=12,
     )
     box_header_style = ParagraphStyle(
@@ -350,6 +361,9 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     # HEADER: Top Left Title & Subtitle + Top Right Brand Logo
     # -------------------------------------------------------------
     logo_url = inv.get("invoice_logo_url")
+    layout = inv.get("invoice_header_layout") if agent_invoice else None
+    if layout == "brand_name":
+        logo_url = None
     logo_flowable = None
     if logo_url:
         try:
@@ -392,9 +406,11 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     header_right = []
     if logo_flowable:
         header_right.append(logo_flowable)
-    else:
+    if not logo_flowable or layout == "both":
         brand_name = escape(str(inv.get("invoice_brand_name") or "TOURVAA")).upper()
         header_right.append(Paragraph(f"<b>{brand_name}</b>", brand_title_style))
+    if agent_invoice and inv.get("invoice_brand_tagline"):
+        header_right.append(Paragraph(escape(str(inv["invoice_brand_tagline"])), doc_header_meta_style))
 
     header_table = Table([[header_left, header_right]], colWidths=[12.2 * cm, 6.0 * cm])
     header_table.setStyle(TableStyle([
@@ -450,7 +466,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     from_card = Table([[Paragraph("FROM", box_header_style)], [from_paragraphs]], colWidths=[8.9 * cm])
     from_card.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, 0), NAVY_HEADER),
+        ("BACKGROUND", (0, 0), (0, 0), header_color),
         ("BACKGROUND", (0, 1), (0, 1), LIGHT_BG),
         ("GRID", (0, 0), (-1, -1), 0.5, LINE),
         ("TOPPADDING", (0, 0), (0, 0), 3.5),
@@ -464,7 +480,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     to_card = Table([[Paragraph(recipient_heading, box_header_style)], [to_paragraphs]], colWidths=[8.9 * cm])
     to_card.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, 0), NAVY_HEADER),
+        ("BACKGROUND", (0, 0), (0, 0), header_color),
         ("BACKGROUND", (0, 1), (0, 1), LIGHT_BG),
         ("GRID", (0, 0), (-1, -1), 0.5, LINE),
         ("TOPPADDING", (0, 0), (0, 0), 3.5),
@@ -513,7 +529,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     ]
     booking_table = Table([booking_headers, booking_values], colWidths=[4.2 * cm, 6.0 * cm, 3.8 * cm, 4.2 * cm])
     booking_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+        ("BACKGROUND", (0, 0), (-1, 0), header_color),
         ("BACKGROUND", (0, 1), (-1, 1), colors.white),
         ("GRID", (0, 0), (-1, -1), 0.5, LINE),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
@@ -599,15 +615,15 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     booking_total_val = inv.get("booking_total") or inv.get("total_amount") or 0
     total_booking_row = [
-        Paragraph("<b>TOTAL BOOKING AMOUNT</b>", ParagraphStyle("tot_lbl", parent=body_bold_style, textColor=NAVY_HEADER)),
+        Paragraph("<b>TOTAL BOOKING AMOUNT</b>", ParagraphStyle("tot_lbl", parent=body_bold_style, textColor=header_color)),
         "",
-        Paragraph(f"<b>{_money(inv, booking_total_val)}</b>", ParagraphStyle("tot_val", parent=td_right_style, fontName="Helvetica-Bold", textColor=NAVY_HEADER)),
+        Paragraph(f"<b>{_money(inv, booking_total_val)}</b>", ParagraphStyle("tot_val", parent=td_right_style, fontName="Helvetica-Bold", textColor=header_color)),
     ]
     price_rows.append(total_booking_row)
 
     price_table = Table(price_rows, colWidths=[10.4 * cm, 4.0 * cm, 3.8 * cm])
     price_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+        ("BACKGROUND", (0, 0), (-1, 0), header_color),
         ("BACKGROUND", (0, 1), (-1, -2), colors.white),
         ("BACKGROUND", (0, -1), (-1, -1), TOTAL_BG),
         ("GRID", (0, 0), (-1, -2), 0.5, LINE),
@@ -640,7 +656,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         summary_table_rows = [
             [Paragraph("Payment line", th_style), Paragraph("Amount / date", th_right_style)],
             [Paragraph("Amount paid to date", body_style), Paragraph(_money(inv, paid_to_date), td_right_style)],
-            [Paragraph(f"<b>{balance_label}</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("bal_due", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else NAVY_HEADER))],
+            [Paragraph(f"<b>{balance_label}</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("bal_due", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else header_color))],
         ]
         if balance_due_val > 0 and inv.get("balance_due_date"):
             summary_table_rows.append([
@@ -649,7 +665,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
             ])
         p_table = Table(summary_table_rows, colWidths=[12.6 * cm, 5.6 * cm])
         p_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
             ("BACKGROUND", (0, 1), (-1, -1), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, LINE),
             ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -665,11 +681,11 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
             [Paragraph("Description", th_style), Paragraph("Amount", th_right_style)],
             [Paragraph("Total booking amount", body_style), Paragraph(_money(inv, booking_total_val), td_right_style)],
             [Paragraph("Payment received", body_style), Paragraph(_money(inv, paid_to_date), td_right_style)],
-            [Paragraph("<b>OUTSTANDING BALANCE</b>", body_bold_style), Paragraph(f"<b>{inv.get('currency', '')} 0.00</b>", ParagraphStyle("zero_bal", parent=td_right_style, fontName="Helvetica-Bold", textColor=NAVY_HEADER))],
+            [Paragraph("<b>OUTSTANDING BALANCE</b>", body_bold_style), Paragraph(f"<b>{inv.get('currency', '')} 0.00</b>", ParagraphStyle("zero_bal", parent=td_right_style, fontName="Helvetica-Bold", textColor=header_color))],
         ]
         r_table = Table(receipt_table_rows, colWidths=[12.6 * cm, 5.6 * cm])
         r_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
             ("BACKGROUND", (0, 1), (-1, -1), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, LINE),
             ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -692,7 +708,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         ]
         p_details_table = Table(p_details_rows, colWidths=[6.0 * cm, 6.0 * cm, 6.2 * cm])
         p_details_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
             ("BACKGROUND", (0, 1), (-1, 1), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, LINE),
             ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -707,7 +723,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         deposit_table_rows = [
             [Paragraph("Payment line", th_style), Paragraph("Amount / date", th_right_style)],
             [Paragraph("Deposit / payment received", body_style), Paragraph(_money(inv, paid_to_date), td_right_style)],
-            [Paragraph("<b>BALANCE DUE</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("dep_bal", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else NAVY_HEADER))],
+            [Paragraph("<b>BALANCE DUE</b>", body_bold_style), Paragraph(f"<b>{_money(inv, balance_due_val)}</b>", ParagraphStyle("dep_bal", parent=td_right_style, fontName="Helvetica-Bold", textColor=DUE_FG if balance_due_val > 0 else header_color))],
         ]
         if balance_due_val > 0 and inv.get("balance_due_date"):
             deposit_table_rows.append([
@@ -716,7 +732,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
             ])
         d_table = Table(deposit_table_rows, colWidths=[12.6 * cm, 5.6 * cm])
         d_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
             ("BACKGROUND", (0, 1), (-1, -1), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, LINE),
             ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -739,7 +755,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         ]
         deposit_details_table = Table(deposit_details_rows, colWidths=[6.0 * cm, 6.0 * cm, 6.2 * cm])
         deposit_details_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY_HEADER),
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
             ("BACKGROUND", (0, 1), (-1, 1), colors.white),
             ("GRID", (0, 0), (-1, -1), 0.5, LINE),
             ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -799,7 +815,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     story.append(Spacer(1, 0.08 * cm))
 
     terms_url = inv.get("terms_url") or f"https://{tourvaa_web.strip('/')}/terms"
-    terms_link_html = f'<link href="{escape(terms_url, quote=True)}"><font color="#07566A"><u>{escape(terms_url)}</u></font></link>'
+    terms_link_html = f'<link href="{escape(terms_url, quote=True)}"><font color="{primary_hex}"><u>{escape(terms_url)}</u></font></link>'
     story.append(Paragraph(f"Tourvaa General Terms and Conditions: {terms_link_html}", body_style))
 
     tour_name_safe = escape(str(inv.get("tour_name") or "this tour"))
@@ -810,9 +826,9 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     if confirmation:
         support_url = escape(str(inv["support_url"]), quote=True)
-        story.append(Paragraph(f'For booking or payment queries, <link href="{support_url}"><font color="#07566A"><u>contact Tourvaa</u></font></link>.', body_style))
+        story.append(Paragraph(f'For booking or payment queries, <link href="{support_url}"><font color="{primary_hex}"><u>contact Tourvaa</u></font></link>.', body_style))
     else:
-        story.append(Paragraph(f'For booking or payment queries, contact <font color="#07566A">{escape(tourvaa_email)}</font>.', body_style))
+        story.append(Paragraph(f'For booking or payment queries, contact <font color="{primary_hex}">{escape(tourvaa_email)}</font>.', body_style))
 
     if confirmation:
         closing_disclaimer = "Please retain this booking confirmation for your records."
@@ -833,15 +849,17 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     # -------------------------------------------------------------
     # FOOTER: Payment Link (Page 6 rule 3) & Support Contact
     # -------------------------------------------------------------
-    story.append(HRFlowable(width="100%", thickness=0.5, color=LINE))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=accent_color))
     story.append(Spacer(1, 0.15 * cm))
 
     payment_link = inv.get("payment_link")
     if balance_due_val > 0 and payment_link:
-        pay_html = f'<b>Pay Balance Online:</b> <link href="{escape(payment_link, quote=True)}"><font color="#07566A"><u>{escape(payment_link)}</u></font></link>'
+        pay_html = f'<b>Pay Balance Online:</b> <link href="{escape(payment_link, quote=True)}"><font color="{primary_hex}"><u>{escape(payment_link)}</u></font></link>'
         story.append(Paragraph(pay_html, center_footer_style))
         story.append(Spacer(1, 0.1 * cm))
 
+    if agent_invoice and inv.get("invoice_footer_thanks"):
+        story.append(Paragraph(escape(str(inv["invoice_footer_thanks"])), center_footer_style))
     if confirmation:
         story.append(Paragraph(contact_html, center_footer_style))
     else:

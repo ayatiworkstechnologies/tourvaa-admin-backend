@@ -13,10 +13,29 @@
 
 ## How to Run
 
-### Step 1: Open the backend folder
+### Windows PowerShell with an existing installation
+
+Open PowerShell in the folder containing `requirements.txt`. If the virtual environment and database are already set up, run these commands on separate lines.
 
 ```powershell
-cd tourvaa-admin-backend
+.\venv\Scripts\Activate.ps1
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+If activation is unavailable, run the server directly without changing PowerShell's execution policy.
+
+```powershell
+.\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+The `python3` and `source` commands in the Linux section are for Bash. In PowerShell, use `py` before activation and `python` after activation.
+
+### Step 1: Open the backend folder
+
+From the Tourvaa workspace root, open the backend directory. Skip this step if you are already there.
+
+```powershell
+Set-Location .\tourvaa-admin-backend
 ```
 
 Run the remaining commands from this folder.
@@ -24,14 +43,16 @@ Run the remaining commands from this folder.
 ### Step 2: Check Python
 
 ```powershell
-python --version
+py --version
 ```
 
 ### Step 3: Create the virtual environment
 
 ```powershell
-python -m venv venv
+py -m venv venv
 ```
+
+Wait for the PowerShell prompt to return. A successful run can finish silently. If you see `KeyboardInterrupt`, repeat the command and let it finish.
 
 ### Step 4: Activate the virtual environment
 
@@ -39,7 +60,10 @@ Windows PowerShell:
 
 ```powershell
 .\venv\Scripts\Activate.ps1
+python -m pip --version
 ```
+
+The pip path should include `tourvaa-admin-backend\venv`. Activate once in each new terminal. For Linux, use the separate Bash quick start below.
 
 Windows Command Prompt:
 
@@ -47,23 +71,13 @@ Windows Command Prompt:
 venv\Scripts\activate.bat
 ```
 
-Linux / Ubuntu:
-
-```bash
-source venv/bin/activate
-```
-
-If PowerShell blocks activation, run this once for the current terminal, then activate again:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
+If PowerShell blocks activation, replace `python` with `.\venv\Scripts\python.exe` in the commands below. Use `.\venv\Scripts\alembic.exe` for Alembic.
 
 ### Step 5: Upgrade pip and install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
 ### Step 6: Configure `.env`
@@ -109,21 +123,21 @@ python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 ### Windows PowerShell quick start
 
-Run each command in order:
+For a new setup, start in the workspace root. Skip the first line if already inside `tourvaa-admin-backend`.
 
 ```powershell
-cd tourvaa-admin-backend
-python -m venv venv
+Set-Location .\tourvaa-admin-backend
+py -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 # Create .env and a local MySQL database before continuing.
 alembic upgrade head
 python seed.py
 python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### Ubuntu / Linux quick start
+### Ubuntu / Linux quick start (Bash only)
 
 ```bash
 cd /var/www/tourvaa/tourvaa-admin-backend

@@ -78,45 +78,40 @@ def compute_commission(
     db: Session,
     *,
     affiliate: Affiliate,
-    link: AffiliateLink,
+    link: AffiliateLink | None = None,
+    tour_id: int | None = None,
+    category_id: int | None = None,
     eligible_amount: Decimal,
 ) -> dict:
-    """Resolve the applicable rate/rule and compute the commission amount.
-
-    Link-level overrides (set directly on the link by whoever created it -
-    admin or, per allowed self-service fields, the affiliate) win outright,
-    matching spec's "link specific" being priority 1 of the hierarchy - they
-    don't need a row in affiliate_commission_rules.
-    """
+    """Use the approved ID rate for percentages and retain fixed agreements."""
     eligible_amount = money(eligible_amount)
 
-    if link.commission_type_override:
+    if link and link.commission_type_override:
         commission_type = link.commission_type_override
-        percentage = money(link.commission_percentage_override or 0)
         fixed_amount = money(link.commission_fixed_override or 0)
         rule_id = None
     else:
         rule = resolve_affiliate_commission_rule(
             db,
             affiliate_id=affiliate.id,
-            tour_id=link.tour_id,
-            category_id=getattr(link.tour, "category_id", None) if link.tour_id else None,
-            affiliate_link_id=link.id,
+            tour_id=link.tour_id if link else tour_id,
+            category_id=getattr(link.tour, "category_id", None) if link else category_id,
+            affiliate_link_id=link.id if link else None,
         )
         if rule:
             commission_type = rule.commission_type
-            percentage = money(rule.percentage or 0)
             fixed_amount = money(rule.fixed_amount or 0)
             rule_id = rule.id
         else:
             commission_type = "percentage"
-            percentage = money(affiliate.commission_percentage or 0)
             fixed_amount = money(0)
             rule_id = None
 
+    percentage = money(affiliate.commission_percentage or 0)
     if commission_type == "fixed":
         commission_amount = fixed_amount
     else:
+        rule_id = None
         commission_amount = money((eligible_amount * percentage) / 100)
 
     return {

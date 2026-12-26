@@ -123,7 +123,13 @@ def _s_click(r: AffiliateClick) -> dict:
 
 
 def _s_conversion(r: AffiliateConversion) -> dict:
+    from app.services.bookings import commission_before_cap
+    before_cap = commission_before_cap(
+        r.booking, r.eligible_amount, r.commission_percentage, r.commission_amount, affiliate=True,
+    ) if r.status not in ("refunded", "void", "reversed") else None
     return {
+        "commission_before_cap": before_cap,
+        "commission_cap_reduction": str(money(before_cap) - money(r.commission_amount)) if before_cap else None,
         "id": r.id, "link_id": r.link_id, "affiliate_id": r.affiliate_id, "booking_id": r.booking_id,
         "booking_code": r.booking.booking_code if r.booking else None,
         "commission_rule_id": r.commission_rule_id,
@@ -226,8 +232,13 @@ def create_link(db: Session, affiliate_id: int, data: AffiliateLinkCreate, actor
     link = AffiliateLink(affiliate_id=affiliate_id, ref_code=_ref_code(), link_type=link_type, tour_id=tour.id if tour else None, custom_alias=alias, status="active", created_by=getattr(actor, "id", None))
     _apply_link_fields(link, data, tour=tour, is_admin=is_admin)
     db.add(link)
-    db.commit()
-    db.refresh(link)
+    db.flush()
+    if is_admin and aff.user_id:
+        enqueue_notification(
+            db, user_id=aff.user_id, notification_type="affiliate_link_created",
+            title="New referral link", message="Tourvaa created a new referral link for you. View it in My Links.",
+            entity_type="affiliate_link", entity_id=link.id, event_key="affiliate_link_created",
+        )
     log_audit(db, actor=actor, action="create_affiliate_link", entity_type="affiliate_link", entity_id=link.id, new_values=_s_link(link))
     db.commit()
     return _s_link(link)
@@ -414,7 +425,13 @@ def list_clicks(db: Session, affiliate_id: int, page: int = 1, limit: int = 20) 
 def list_conversions(db: Session, affiliate_id: int, page: int = 1, limit: int = 20) -> dict:
     q = db.query(AffiliateConversion).filter(AffiliateConversion.affiliate_id == affiliate_id).order_by(AffiliateConversion.id.desc())
     total = q.count()
+    from app.services.report_records import latest_records
     items = [_s_conversion(r) for r in q.offset((page - 1) * limit).limit(limit).all()]
+    records = latest_records(db, "affiliate", [item["booking_id"] for item in items])
+    for item in items:
+        record = records.get(item["booking_id"])
+        if record and record["party_id"] == affiliate_id:
+            item["recorded_status"] = record["status"]
     return {"items": items, "total": total, "page": page, "limit": limit, "total_pages": max(1, ceil(total / limit))}
 
 
@@ -472,23 +489,26 @@ def record_conversion(db: Session, *, ref_code: str, booking_id: int, booking_am
     if not aff:
         return None
 
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking or (booking.affiliate_id is not None and booking.affiliate_id != aff.id):
+        return None
     existing = db.query(AffiliateConversion).filter(AffiliateConversion.booking_id == booking_id).first()
     if existing:
-        return existing
+        return existing if existing.affiliate_id == aff.id else None
 
     eligible_amount = money(booking_amount)
+    if eligible_amount <= 0:
+        return None
     calc = compute_commission(db, affiliate=aff, link=link, eligible_amount=eligible_amount)
 
-    # Commission-deduction business model: affiliate commission is carved
-    # OUT of Tourvaa's own commission on this booking, never paid
-    # additionally -- so it can never exceed what is left of Tourvaa's
-    # commission after any agent commission already taken from it.
-    # See services.bookings._apply_commission_snapshot.
-    from app.services.bookings import remaining_channel_commission_pool, _recompute_tourvaa_net_revenue
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    commission_cap = remaining_channel_commission_pool(booking) if booking else None
-    if commission_cap is not None and money(calc["commission_amount"]) > commission_cap:
-        calc = {**calc, "commission_amount": commission_cap}
+    from app.services.bookings import remaining_channel_commission_pool, _recompute_tourvaa_net_revenue, partner_percentage_amount
+    if calc["commission_type"] == "percentage":
+        calc["commission_amount"] = partner_percentage_amount(booking, eligible_amount, calc["commission_percentage"])
+    else:
+        # Existing fixed agreements retain their settlement limit.
+        commission_cap = remaining_channel_commission_pool(booking)
+        if commission_cap is not None:
+            calc["commission_amount"] = min(money(calc["commission_amount"]), commission_cap)
 
     conversion = AffiliateConversion(
         link_id=link.id,
@@ -508,13 +528,10 @@ def record_conversion(db: Session, *, ref_code: str, booking_id: int, booking_am
     db.add(conversion)
     db.flush()
 
-    if booking and booking.tourvaa_commission_amount is not None:
-        booking.affiliate_commission_base_amount = eligible_amount
-        booking.affiliate_commission_percentage = calc["commission_percentage"]
-        booking.affiliate_commission_amount = calc["commission_amount"]
-        # Recomputed from all components so an agent deduction on the same
-        # booking is never overwritten.
-        _recompute_tourvaa_net_revenue(booking)
+    booking.affiliate_commission_base_amount = eligible_amount
+    booking.affiliate_commission_percentage = calc["commission_percentage"]
+    booking.affiliate_commission_amount = calc["commission_amount"]
+    _recompute_tourvaa_net_revenue(booking)
 
     _wallet_entry(
         db, affiliate_id=aff.id, transaction_type="COMMISSION_CREDIT", amount=conversion.final_commission,
@@ -528,6 +545,35 @@ def record_conversion(db: Session, *, ref_code: str, booking_id: int, booking_am
             entity_type="affiliate_conversion", entity_id=conversion.id,
         )
     return conversion
+
+
+def sync_conversion_amount(db: Session, booking: Booking, base: Decimal) -> None:
+    """Reconcile instalments and refunds once against the original agreed rate."""
+    from app.services.bookings import _recompute_tourvaa_net_revenue, partner_percentage_amount
+    row = db.query(AffiliateConversion).filter_by(booking_id=booking.id).with_for_update().first()
+    if not row or (booking.affiliate_id is not None and row.affiliate_id != booking.affiliate_id):
+        return
+    if row.status not in ("pending", "confirmed", "available") or not row.commission_percentage:
+        return
+    held = db.query(AffiliatePayoutItem.id).join(AffiliatePayout).filter(
+        AffiliatePayoutItem.conversion_id == row.id,
+        AffiliatePayout.status.in_(("requested", "approved", "processing", "paid")),
+    ).first()
+    if held:
+        return
+    amount = partner_percentage_amount(booking, base, row.commission_percentage)
+    delta = money(amount - row.commission_amount)
+    row.eligible_amount = row.booking_amount = base
+    row.commission_amount = row.final_commission = amount
+    row.adjustment_amount = money(row.adjustment_amount or 0) + delta
+    booking.affiliate_commission_amount = amount
+    booking.affiliate_commission_base_amount = base
+    _recompute_tourvaa_net_revenue(booking)
+    if delta:
+        _wallet_entry(db, affiliate_id=row.affiliate_id, transaction_type="COMMISSION_ADJUSTMENT",
+                      amount=delta, currency=row.currency, commission_id=row.id,
+                      reference_type="booking", reference_id=booking.id,
+                      description="Reconciled commission against net booking payments")
 
 
 def reverse_conversion(db: Session, booking_id: int, *, refund_amount: Optional[Decimal] = None, refund_percentage: Optional[Decimal] = None) -> Optional[AffiliateConversion]:
@@ -548,7 +594,9 @@ def reverse_conversion(db: Session, booking_id: int, *, refund_amount: Optional[
     if not conversion or conversion.status in ("paid", "void", "reversed"):
         return conversion
 
-    original = money(conversion.original_commission if conversion.original_commission is not None else conversion.commission_amount)
+    # A later instalment can increase the balance after the initial credit.
+    # Reverse the current unpaid commission, preserving the original for audit.
+    original = money(conversion.commission_amount)
 
     is_full = refund_amount is None and refund_percentage is None
     if not is_full and refund_percentage is not None:
@@ -600,16 +648,32 @@ def reverse_conversion(db: Session, booking_id: int, *, refund_amount: Optional[
 def get_commissions(db: Session, affiliate_id: int) -> dict:
     rows = db.query(AffiliateConversion).filter(AffiliateConversion.affiliate_id == affiliate_id).all()
     completed_ids = {r.id for r in rows if is_booking_payout_eligible(r.booking)}
-    live_rows = [r for r in rows if r.status not in ("void", "reversed")]
-    total_commission = sum(money(r.commission_amount) for r in live_rows if r.id in completed_ids or r.status == "paid")
-    pending = sum(money(r.commission_amount) for r in rows if r.id in completed_ids and r.status == "pending")
+    by_currency = {}
+    for row in rows:
+        code = (row.currency or "USD").strip().upper()
+        group = by_currency.setdefault(code, dict.fromkeys(
+            ("total_commission", "pending_commission", "available_commission", "paid_commission"), money(0)
+        ))
+        amount = money(row.commission_amount)
+        if row.status not in ("void", "reversed") and (row.id in completed_ids or row.status == "paid"):
+            group["total_commission"] += amount
+        if row.status == "paid":
+            group["paid_commission"] += amount
+        if row.id in completed_ids and row.status in ("pending", "available"):
+            group[f"{row.status}_commission"] += amount
+    total_commission = sum(group["total_commission"] for group in by_currency.values())
+    pending = sum(group["pending_commission"] for group in by_currency.values())
     confirmed = sum(money(r.commission_amount) for r in rows if r.id in completed_ids and r.status == "confirmed")
-    available = sum(money(r.commission_amount) for r in rows if r.id in completed_ids and r.status == "available")
-    paid = sum(money(r.commission_amount) for r in rows if r.status == "paid")
+    available = sum(group["available_commission"] for group in by_currency.values())
+    paid = sum(group["paid_commission"] for group in by_currency.values())
     void = sum(money(r.commission_amount) for r in rows if r.status in ("void", "reversed"))
     return {
         "affiliate_id": affiliate_id,
         "total_conversions": len(rows),
+        "commissions_by_currency": [
+            {"currency": code, **{key: str(value) for key, value in totals.items()}}
+            for code, totals in sorted(by_currency.items())
+        ],
         "total_commission": str(total_commission),
         "pending_commission": str(pending),
         "confirmed_commission": str(confirmed),

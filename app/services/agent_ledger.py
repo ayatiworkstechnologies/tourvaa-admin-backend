@@ -413,7 +413,7 @@ def mark_payout_paid(db: Session, payout_id: int, data: AgentPayoutMarkPaid, act
         _email_agent_payout(db, payout, "agent_payout_paid", "Payout paid", f"Your payout has been paid. Reference: {payout.reference_number or 'N/A'}.")
         db.commit()
 
-    log_audit(db, actor=actor, action="mark_agent_payout_paid", entity_type="agent_payout", entity_id=payout_id, old_values={"status": "pending"}, new_values={"status": "paid"}, request=request)
+    log_audit(db, actor=actor, action="mark_agent_payout_paid", entity_type="agent_payout", entity_id=payout_id, old_values={"status": "approved"}, new_values={"status": "paid"}, request=request)
     return _serialize_payout(payout)
 
 

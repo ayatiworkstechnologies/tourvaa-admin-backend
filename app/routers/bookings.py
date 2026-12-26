@@ -2,7 +2,7 @@ import csv
 import io
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -135,6 +135,15 @@ def add_booking(data: BookingCreate, request: Request, background_tasks: Backgro
 @router.get("/{booking_id}")
 def booking_detail(booking_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_any_permission("bookings.view", "view-bookings"))):
     return {"status": "success", "data": get_booking_detail(db, booking_id, actor=current_user, request=request)}
+
+
+@router.get("/{booking_id}/agent-confirmation")
+def agent_confirmation(booking_id: int, db: Session = Depends(get_db),
+                       current_user: User = Depends(require_any_permission("bookings.view", "view-bookings"))):
+    from app.services.confirmation_receipts import download_agent_confirmation
+
+    path, filename = download_agent_confirmation(db, booking_id, current_user)
+    return FileResponse(path, media_type="application/pdf", filename=filename)
 
 
 @router.post("/{booking_id}/hide-from-agent")

@@ -25,6 +25,7 @@ def test_profile_landline_survives_self_update_mapping(portal_schema, update_sch
         return (mapped.business_info if nested else mapped).landline
 
     assert normalized("+64 9 379 2020") == "+6493792020"
+    assert normalized("+64 9 222 3434") == "+6492223434"
     assert normalized("") is None
     assert "landline" not in portal_schema().model_dump(exclude_unset=True)
     with pytest.raises(ValidationError, match="valid landline"):
@@ -90,7 +91,8 @@ def test_portal_profile_updates_persist_and_clear_landline_without_changing_mobi
     engine.dispose()
 
 
-def test_booking_create_persists_lead_landline():
+@pytest.mark.parametrize("number", ["+6493792020", "+6492223434"])
+def test_booking_create_persists_lead_landline(number):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
@@ -110,11 +112,11 @@ def test_booking_create_persists_lead_landline():
             customer_id=customer.id, booking_source="customer", agreed_terms=True,
             travellers=[{
                 "traveller_type": "adult", "full_name": "Test Traveller", "age": 30,
-                "is_primary_contact": True, "phone": "+64211234567", "landline": "+6493792020",
+                "is_primary_contact": True, "phone": "+64211234567", "landline": number,
             }],
         ))
         traveller = db.get(Booking, result["id"]).travellers[0]
-        assert traveller.landline == "+6493792020"
+        assert traveller.landline == number
         assert traveller.phone == "+64211234567"
     engine.dispose()
 

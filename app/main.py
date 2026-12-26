@@ -8,7 +8,7 @@ from sqlalchemy import inspect
 import logging
 
 from app.database import SessionLocal, engine
-from app.config import get_storage_root, settings
+from app.config import get_private_docs_root, get_storage_root, settings
 from app.middleware.cors import setup_cors
 from app.middleware.api_cache import ApiNoStoreMiddleware
 from app.middleware.csrf import CsrfMiddleware
@@ -719,16 +719,17 @@ async def _lifespan(_app: FastAPI):
 app.router.lifespan_context = _lifespan
 
 setup_cors(app)
-app.add_middleware(ApiNoStoreMiddleware)
 app.add_middleware(CsrfMiddleware)
+# Apply response protections to early CSRF rejections as well as routed requests.
+app.add_middleware(ApiNoStoreMiddleware)
 
 storage_root = get_storage_root()
+private_docs_root = get_private_docs_root()
 storage_root.joinpath("uploads", "profile-images").mkdir(parents=True, exist_ok=True)
 storage_root.joinpath("uploads", "admin-assets").mkdir(parents=True, exist_ok=True)
 app.mount("/storage", StaticFiles(directory=str(storage_root)), name="storage")
 
 # Private document storage -- lives outside the public /storage mount
-private_docs_root = storage_root.parent / "private-docs"
 private_docs_root.joinpath("supplier-documents").mkdir(parents=True, exist_ok=True)
 private_docs_root.joinpath("agent-documents").mkdir(parents=True, exist_ok=True)
 private_docs_root.joinpath("invoices").mkdir(parents=True, exist_ok=True)

@@ -16,7 +16,13 @@ class ApiNoStoreMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        path = request.url.path
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if path.startswith("/storage/"):
+            # Uploaded assets may be opened directly as documents.
+            response.headers.setdefault("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:")
+        if path == "/api" or path.startswith("/api/"):
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
             response.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"

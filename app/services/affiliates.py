@@ -12,8 +12,8 @@ from app.models.users import User, UserRole
 from app.utils.money import utcnow
 
 AFFILIATE_DOCUMENT_TYPES = {
-    "company_registration": {"label": "Business Registration Certificate", "required": True},
-    "iata_accreditation": {"label": "IATA Accreditation / Travel Licence", "required": True},
+    "company_registration": {"label": "Business Registration Certificate", "required": False},
+    "iata_accreditation": {"label": "IATA Accreditation / Travel Licence", "required": False},
     "industry_certification": {"label": "Industry Certifications", "required": False},
     "other_licences": {"label": "Other Licences", "required": False},
     "supporting_documents": {"label": "Additional Supporting Documents", "required": False},
@@ -297,8 +297,7 @@ def reject_affiliate_bank_edit(db: Session, affiliate_id: int, reason: str, acto
 
 
 def submit_affiliate_verification(db: Session, user: User, request: Request | None = None):
-    """Self-service: an affiliate signals their profile/documents are ready
-    for admin review. Mirrors services.suppliers._submit_supplier_verification."""
+    """Submit the affiliate profile for review without requiring documents."""
     item = db.query(Affiliate).filter(Affiliate.user_id == user.id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Affiliate profile not found")

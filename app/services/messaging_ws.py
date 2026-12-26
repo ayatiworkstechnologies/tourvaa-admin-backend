@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from fastapi import WebSocket
-from jose import JWTError, jwt
+import jwt
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
@@ -95,11 +95,14 @@ class _TicketStore:
             except Exception as exc:
                 logger.warning("WS ticket store: Redis error on redeem (%s), trying signed fallback", exc)
         try:
-            payload = jwt.decode(ticket, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+            payload = jwt.decode(
+                ticket, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
+                options={"require": ["exp", "sub", "purpose", "jti"]},
+            )
             if payload.get("purpose") != "ws_ticket":
                 return None
             return int(payload["sub"])
-        except (JWTError, KeyError, TypeError, ValueError):
+        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
             return None
 
     def _sweep(self):

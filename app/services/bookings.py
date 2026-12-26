@@ -488,17 +488,89 @@ def _legacy_affiliate_eligible_amount(booking: Booking):
     return max(money(0), eligible)
 
 
+def _storefront_partner_base(booking: Booking, *, estimate=False) -> Decimal:
+    """Checkout already includes discounts, fees, markup and extras."""
+    total = booking.final_amount if booking.final_amount is not None else booking.total_cost
+    total = max(money(0), money(total or 0))
+    return total if estimate else min(total, max(money(0), money(booking.amount_paid or 0)))
+
+
+def _partner_exchange_rate(booking: Booking) -> Decimal:
+    if supplier_booking_currency(booking).upper() == (booking.currency or "USD").upper():
+        return Decimal(1)
+    rate = Decimal(str(booking.exchange_rate or 0))
+    if not rate.is_finite() or rate <= 0:
+        raise ValueError("Missing booking exchange rate for commission")
+    return rate
+
+
+def eligible_partner_amount(booking: Booking, *, estimate=False) -> Decimal:
+    """Storefront receipts in the existing settlement currency."""
+    base = _storefront_partner_base(booking, estimate=estimate)
+    return money(base / _partner_exchange_rate(booking)) if base else money(0)
+
+
+def partner_percentage_amount(booking: Booking, base: Decimal, rate, *, estimate=False) -> Decimal:
+    """Round in checkout currency before converting for settlement."""
+    if not base or not rate:
+        return money(0)
+    storefront = _storefront_partner_base(booking, estimate=estimate)
+    fx = _partner_exchange_rate(booking)
+    if money(storefront / fx) != money(base):
+        # Historical or reserved entries may differ from today's net receipts.
+        return money(money(base) * money(rate) / 100)
+    return money(money(storefront * money(rate) / 100) / fx)
+
+
 def affiliate_eligible_amount(booking: Booking):
-    """Base amount for affiliate commission: the booking's snapshotted
-    commission base (tour selling amount after the supplier's share of
-    discounts, excluding tax, service fee, gateway fee, agent markup and
-    non-commissionable/cost-plus add-ons) -- the same base Tourvaa's own
-    commission is computed on, so an affiliate rate below Tourvaa's rate can
-    never exceed Tourvaa's commission. Refund-time proration is handled
-    separately by affiliate_tracking.reverse_conversion."""
-    if booking.commission_base_amount is not None:
-        return money(booking.commission_base_amount)
-    return _legacy_affiliate_eligible_amount(booking)
+    if getattr(booking, "amount_paid", None) is None:
+        # Pre-payment-history snapshots cannot be reconstructed.
+        if booking.commission_base_amount is not None:
+            return money(booking.commission_base_amount)
+        return _legacy_affiliate_eligible_amount(booking)
+    return eligible_partner_amount(booking)
+
+
+def commission_before_cap(booking, base, rate, amount, *, affiliate=False, estimate=False):
+    """Identify legacy capped ledger amounts without altering issued payouts."""
+    if not booking or booking.tourvaa_commission_amount is None or not rate or not base or amount is None:
+        return None
+    cap = money(booking.tourvaa_commission_amount)
+    if affiliate:
+        cap -= money(booking.agent_commission_amount or 0)
+    try:
+        uncapped = partner_percentage_amount(booking, base, rate, estimate=estimate)
+    except ValueError:
+        # A missing legacy FX snapshot must not block reading a settled record.
+        uncapped = money(money(base) * money(rate) / 100)
+    if uncapped > money(amount) == max(money(0), cap):
+        return money_str(uncapped)
+    return None
+
+
+def sync_partner_commissions(db: Session, booking: Booking) -> None:
+    """Update unsettled percentage commissions only. Payouts stay immutable."""
+    from app.models.agent_ledger import AgentLedger
+    from app.services.affiliate_tracking import sync_conversion_amount
+
+    if booking.booking_status in {"cancelled", "declined", "expired"}:
+        return
+    base = eligible_partner_amount(booking)
+    if booking.agent_id and booking.agent_commission_percentage is not None:
+        ledger = db.query(AgentLedger).filter_by(booking_id=booking.id).with_for_update().first()
+        if (not ledger or (ledger.agent_id == booking.agent_id and ledger.status == "pending" and not ledger.amount_paid)):
+            amount = partner_percentage_amount(booking, base, booking.agent_commission_percentage)
+            if booking.agent_commission_amount != amount or booking.agent_commission_base_amount != base:
+                log_audit(db, actor=None, action="agent_commission_reconciled", entity_type="booking",
+                          entity_id=booking.id, old_values={"commission": booking.agent_commission_amount},
+                          new_values={"commission": amount, "base": base})
+                booking.agent_commission_base_amount = base
+                booking.agent_commission_amount = amount
+                if ledger:
+                    ledger.commission_amount = ledger.net_payable = ledger.amount_pending = amount
+                _recompute_tourvaa_net_revenue(booking)
+    if booking.affiliate_ref_code:
+        sync_conversion_amount(db, booking, base)
 
 
 def _supplier_discount_share(amount, funded_by) -> Decimal:
@@ -675,11 +747,9 @@ def _apply_commission_snapshot(db: Session, booking: Booking, pricing_details: d
     conversion, dashboards) reads these columns instead of re-deriving.
 
     The commission percentage is resolved once, here (slab > tour > supplier
-    > platform minimum as of booking time). Agent commission is carved out
-    of Tourvaa's commission and computed on the same commission base --
-    never on tax, fees or agent markup -- and a rate or amount above
-    Tourvaa's commission is rejected rather than letting Tourvaa's net go
-    negative."""
+    > platform minimum as of booking time). Agent percentages accrue on
+    net payments. Unpaid estimates are display-only.
+    """
     if pricing_details:
         for field in ("price_source", "date_price_id", "admin_markup_percentage", "supplier_base_amount", "adult_unit_price", "child_unit_price", "infant_unit_price", "single_supplement_amount", "group_discount_base_amount", "group_discount_percentage"):
             if field in pricing_details:
@@ -704,19 +774,19 @@ def _apply_commission_snapshot(db: Session, booking: Booking, pricing_details: d
     booking.agent_commission_percentage = None
     booking.agent_commission_amount = None
 
-    if booking.booking_source == "agent" and booking.agent:
-        agent = booking.agent
+    if booking.booking_source == "agent" and booking.agent_id is not None:
+        # An already-loaded relationship may still refer to the previous ID during repricing.
+        agent = db.get(Agent, booking.agent_id)
+        if agent is None:
+            raise HTTPException(status_code=422, detail="Booking agent not found")
         discount_type = (agent.discount_type or "").strip().lower()
         discount_value = money(agent.discount_value or 0)
-        commission_pct = split["commission_percentage"]
-        if discount_type == "percentage" and commission_pct > 0 and discount_value > commission_pct:
-            raise HTTPException(
-                status_code=422,
-                detail=f"This agent's commission rate ({discount_value}%) cannot exceed Tourvaa's commission on this tour ({commission_pct}%).",
-            )
-        agent_base = split["commission_base_amount"]
-        agent_commission_amount = compute_agent_commission(agent, agent_base)
-        if agent_commission_amount > split["commission_amount"]:
+        agent_base = eligible_partner_amount(booking) if discount_type == "percentage" else split["commission_base_amount"]
+        agent_commission_amount = (
+            partner_percentage_amount(booking, agent_base, discount_value)
+            if discount_type == "percentage" else compute_agent_commission(agent, agent_base)
+        )
+        if discount_type != "percentage" and agent_commission_amount > split["commission_amount"]:
             raise HTTPException(
                 status_code=422,
                 detail="This agent's commission amount cannot exceed Tourvaa's commission on this booking.",
@@ -757,11 +827,7 @@ def _lock_legacy_booking_financials(db: Session, booking: Booking) -> None:
 
 
 def compute_agent_commission(agent, gross_amount):
-    """Platform-paid commission Tourvaa owes an agent -- the agent's ONLY
-    earning under the commission-only model. gross_amount must be the
-    booking's commission base (tour selling amount), never the customer
-    total with tax, fees or agent markup. Single shared formula used by the
-    booking snapshot and the dashboard's legacy fallback."""
+    """Calculate the agreed commission on the caller-supplied eligible amount."""
     discount_type = ((agent.discount_type if agent else None) or "").strip().lower()
     discount_value = money(agent.discount_value or 0) if agent else money(0)
     gross_amount = money(gross_amount or 0)
@@ -1073,7 +1139,7 @@ def serialize_booking(db: Session, booking: Booking, detail: bool = False, inclu
                 "supplier_price": money_str(booking.supplier_price) if booking.supplier_price is not None else None,
                 "supplier_currency": booking.supplier_currency,
                 "tourvaa_selling_price": money_str(booking.tourvaa_selling_price) if booking.tourvaa_selling_price is not None else None,
-                "display_currency": booking.display_currency,
+                "display_currency": booking.currency or booking.display_currency,
                 "exchange_rate": str(booking.exchange_rate) if booking.exchange_rate is not None else None,
                 "exchange_rate_source": booking.exchange_rate_source,
                 "exchange_rate_captured_at": booking.exchange_rate_captured_at,
@@ -1118,10 +1184,11 @@ def serialize_booking(db: Session, booking: Booking, detail: bool = False, inclu
             breakdown = compute_booking_supplier_financials(db, booking)
             supplier_ledger = (
                 db.query(SupplierLedger)
-                .filter(SupplierLedger.booking_id == booking.id)
+                .filter_by(booking_id=booking.id, supplier_id=booking.supplier_id)
                 .order_by(SupplierLedger.id.desc())
                 .first()
             )
+            breakdown = _supplier_display_amounts(breakdown, supplier_ledger)
             supplier_payout = None
             if supplier_ledger:
                 supplier_payout = (
@@ -1175,7 +1242,7 @@ def serialize_booking(db: Session, booking: Booking, detail: bool = False, inclu
             data.update({
                 "tourvaa_commission_percentage": money_str(booking.tourvaa_commission_percentage) if booking.tourvaa_commission_percentage is not None else None,
                 "tourvaa_commission_amount": money_str(booking.tourvaa_commission_amount) if booking.tourvaa_commission_amount is not None else None,
-                "supplier_net_payable": money_str(booking.supplier_net_payable) if booking.supplier_net_payable is not None else None,
+                "supplier_net_payable": money_str(breakdown["net_payable"]) if breakdown else None,
                 "agent_commission_percentage": money_str(booking.agent_commission_percentage) if booking.agent_commission_percentage is not None else None,
                 "agent_commission_amount": money_str(booking.agent_commission_amount) if booking.agent_commission_amount is not None else None,
                 "affiliate_commission_percentage": money_str(booking.affiliate_commission_percentage) if booking.affiliate_commission_percentage is not None else None,
@@ -1378,6 +1445,16 @@ def _hide_supplier_reassignment_from_external_partner(data: dict, booking: Booki
     return data
 
 
+def _agent_due_date(db, booking, invoice):
+    if not booking.amount_pending:
+        return None
+    due = booking.payment_due_date
+    if not due and invoice and invoice.balance_due_date and invoice.balance_due_date != booking.tour_start_date:
+        due = invoice.balance_due_date
+    due = due or _balance_due_date(db, booking) or (invoice.balance_due_date if invoice else None)
+    return due.isoformat() if due else None
+
+
 def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
     """Return agent-only settlement data from the authoritative ledger records."""
     if booking.booking_source != "agent" or booking.agent_id is None:
@@ -1386,7 +1463,11 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
     from app.models.agent_ledger import AgentLedger, AgentPayout, AgentPayoutItem
     from app.models.invoices import Invoice
 
-    ledger = db.query(AgentLedger).filter(AgentLedger.booking_id == booking.id).order_by(AgentLedger.id.desc()).first()
+    entries = db.query(AgentLedger).filter_by(booking_id=booking.id)
+    ledger = entries.filter_by(agent_id=booking.agent_id).order_by(AgentLedger.id.desc()).first()
+    if ledger is None and entries.first() is not None:
+        # Never expose a previous owner's settlement or apply their snapshot to another agent.
+        return None
     payout = None
     if ledger:
         payout = (
@@ -1403,7 +1484,24 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
     commission_currency = str(
         ledger.currency if ledger and ledger.currency else supplier_booking_currency(booking)
     ).upper()
-    commission_in_booking_currency = supplier_amount_in_booking_currency(booking, commission_amount)
+    rate = booking.agent_commission_percentage
+    reversed_entry = bool(ledger and ledger.status == "refunded")
+    estimate = bool(reserved and not booking.amount_paid and rate is not None
+                    and booking.payment_status not in {"refunded", "partially_refunded"}
+                    and booking.booking_status not in {"cancelled", "expired", "declined"}
+                    and (ledger is None or ledger.status == "pending"))
+    base = booking.agent_commission_base_amount
+    if reversed_entry:
+        # Reversal retains the historical ledger amount for audit, but nothing is owed.
+        base = commission_amount = money(0)
+    elif estimate:
+        base = eligible_partner_amount(booking, estimate=True)
+        commission_amount = partner_percentage_amount(booking, base, rate, estimate=True)
+    before_cap = commission_before_cap(booking, base, rate, commission_amount, estimate=estimate)
+    commission_in_booking_currency = (
+        commission_amount if commission_currency == (booking.currency or "USD").upper()
+        else supplier_amount_in_booking_currency(booking, commission_amount)
+    )
     # The amount an agent owes Tourvaa is the booking total less the
     # commission that Tourvaa pays the agent.  Do not reuse agent_net_price:
     # it is a legacy price snapshot and is not this settlement amount.
@@ -1412,6 +1510,12 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
     return {
         "transaction_type": "Booking Reserved" if reserved else "Full Payment",
         "is_reserved": reserved,
+        "commission_estimate": estimate,
+        "commission_before_cap": before_cap,
+        "commission_cap_reduction": money_str(money(before_cap) - commission_amount) if before_cap else None,
+        "commission_base_amount": money_str(base) if rate is not None and base is not None else None,
+        "effective_commission_percentage": money_str(commission_amount * 100 / money(base)) if before_cap else None,
+        "commission_reversed": reversed_entry,
         "currency": str(booking.currency or "USD").upper(),
         "commission_currency": commission_currency,
         "amount_paid": money_str(booking.amount_paid),
@@ -1421,16 +1525,21 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
         # against the customer total, so never use that value for display.
         "commission_percentage": money_str(booking.agent_commission_percentage if booking.agent_commission_percentage is not None else ledger.commission_percentage if ledger else None),
         "commission_amount": money_str(commission_amount),
-        "commission_payable": money_str(ledger.net_payable if ledger else booking.agent_commission_amount),
+        "commission_payable": "0.00" if reversed_entry or estimate else money_str(ledger.net_payable if ledger else booking.agent_commission_amount),
         "commission_status": ledger.status if ledger else "pending",
         "commission_payment_date": payout.paid_at.isoformat() if payout and payout.paid_at else None,
         "agent_price_after_commission": money_str(agent_price_after_commission),
         "invoice_status": invoice.status if invoice else "pending",
-        "payment_due_date": (
-            invoice.balance_due_date.isoformat() if invoice and invoice.balance_due_date
-            else booking.payment_due_date.isoformat() if booking.payment_due_date else None
-        ),
+        "payment_due_date": _agent_due_date(db, booking, invoice),
     }
+
+
+def _supplier_display_amounts(breakdown, ledger):
+    """Use the recorded settlement for this supplier when one exists."""
+    if not ledger or ledger.status == "refunded":
+        return breakdown
+    return {**breakdown, "currency": ledger.currency, "gross_amount": ledger.gross_amount,
+            "net_payable": ledger.net_payable, "commission_amount": ledger.commission_amount}
 
 
 def _supplier_payment_summary(db: Session, booking: Booking) -> dict | None:
@@ -1438,7 +1547,8 @@ def _supplier_payment_summary(db: Session, booking: Booking) -> dict | None:
     breakdown = compute_booking_supplier_financials(db, booking)
     if not breakdown:
         return None
-    ledger = db.query(SupplierLedger).filter(SupplierLedger.booking_id == booking.id).order_by(SupplierLedger.id.desc()).first()
+    ledger = db.query(SupplierLedger).filter_by(booking_id=booking.id, supplier_id=booking.supplier_id).order_by(SupplierLedger.id.desc()).first()
+    breakdown = _supplier_display_amounts(breakdown, ledger)
     payout = None
     if ledger:
         payout = (
@@ -2312,6 +2422,9 @@ def get_booking_detail(db: Session, booking_id: int, actor: Optional[User] = Non
         data["supplier_cancellation_terms"] = supplier_cancellation_terms(db, booking)
     else:
         data = _hide_supplier_reassignment_from_external_partner(data, booking, role)
+    from app.services.report_records import booking_records, is_back_office
+    if role != "admin" or is_back_office(actor):
+        data["report_records"] = booking_records(db, booking, role)
     return data
 
 
@@ -2650,6 +2763,10 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
             customer_addon_rows,
         )
 
+    if offline_agent_reservation and not booking.payment_due_date:
+        scheduled = _balance_due_date(db, booking)
+        if scheduled:
+            booking.payment_due_date = datetime.combine(scheduled, datetime.min.time(), tzinfo=timezone.utc)
     _history(db, booking, None, booking.booking_status, actor, _user_role(actor), "Booking created")
     if _belongs_to_customer_portal(booking):
         customer.total_bookings = (customer.total_bookings or 0) + 1
@@ -2989,6 +3106,19 @@ def update_booking_status(db: Session, booking_id: int, data: BookingStatusUpdat
     customer_label = _booking_status_label(data.booking_status, "customer", booking.cancellation_source)
     agent_label = _booking_status_label(data.booking_status, "agent", booking.cancellation_source)
     is_final_confirmation = data.booking_status == "confirmed"
+    if (is_final_confirmation and booking.booking_source == "agent"
+            and booking.agent_payment_method in {"pay_later", "credit", "bank_transfer"}):
+        # Manual confirmation must issue the same document as supplier acceptance.
+        from app.models.invoices import Invoice
+        from app.schemas.invoices import InvoiceGenerateRequest
+        from app.services.invoices import generate_invoice
+
+        if not db.query(Invoice.id).filter_by(booking_id=booking.id, payment_id=None).first():
+            try:
+                generate_invoice(db, InvoiceGenerateRequest(booking_id=booking.id), actor, request)
+            except Exception:
+                db.rollback()
+                logger.exception("Reservation invoice generation failed for booking %s", booking.id)
     cancellation_policy = _cancellation_policy_summary(db, booking) if is_final_confirmation else ""
     payment_summary = _booking_payment_email_summary(booking)
     notification_title = "Your Tourvaa Booking Is Confirmed" if is_final_confirmation else "Booking updated"
@@ -3457,8 +3587,7 @@ def supplier_accept_booking(db: Session, booking_id: int, data: SupplierDecision
         if booking.booking_source == "agent" and not get_allow_agent_and_affiliate_same_booking(db):
             # Default business rule: an agent booking pays agent commission
             # ONLY -- it must not also pay affiliate commission on the same
-            # booking (both are carved out of the same Tourvaa commission
-            # pool, see _apply_commission_snapshot). Admin can opt back in
+            # booking. Admin can opt back in
             # via allow_agent_and_affiliate_commission_same_booking.
             logger.info("Skipped affiliate conversion for agent booking %s (allow_agent_and_affiliate_commission_same_booking is off)", booking.id)
         else:
