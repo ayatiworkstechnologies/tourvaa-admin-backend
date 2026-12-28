@@ -37,6 +37,8 @@ logs/
 # ── Tests & Coverage ──────────────────────────────────────────────────────────
 .pytest_cache/
 .pytest_tmp/
+/.pytest-pdf-*/
+/test-tmp-*/
 .coverage
 htmlcov/
 coverage.xml
