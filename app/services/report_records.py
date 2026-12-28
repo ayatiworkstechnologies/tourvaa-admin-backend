@@ -3,6 +3,7 @@ from fastapi import HTTPException
 from sqlalchemy import and_, exists, func, or_
 
 from app.models.affiliate_tracking import AffiliateConversion
+from app.models.agents import Agent
 
 from app.models.audit import AuditLog
 from app.models.bookings import Booking
@@ -16,6 +17,10 @@ def is_back_office(actor):
 
     slug = getattr(getattr(actor, "role", None), "slug", "")
     return bool(slug and slug.lower() != "agent" and get_portal_for_role(slug) == "admin")
+
+
+def eligible_report_agent():
+    return and_(Agent.status == "active", Agent.approval_status == "approved")
 
 
 def eligible_report_bookings(audience):
@@ -32,6 +37,8 @@ def eligible_report_bookings(audience):
         or_(Booking.booking_status != "pending_payment",
             Booking.payment_status.notin_(("pending", "unpaid")), offline_reservation),
     ]
+    if audience == "agent":
+        conditions.extend((Booking.booking_source == "agent", Booking.agent.has(eligible_report_agent())))
     if audience == "customer":
         # On Agent reservations the linked customer is a traveller, not the payer.
         conditions.append(Booking.booking_source != "agent")

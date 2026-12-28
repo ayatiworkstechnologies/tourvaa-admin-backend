@@ -52,6 +52,7 @@ def _confirmation_data(db: Session, booking: Booking, travellers: list[BookingTr
         "invoice_brand_name", "invoice_logo_url", "logo", "company_legal_name", "company_name",
         "company_address", "support_email", "support_phone",
         "invoice_header_color", "invoice_primary_color", "invoice_accent_color", "invoice_footer_legal",
+        "invoice_header_layout", "invoice_brand_tagline", "invoice_footer_thanks",
     )
     rows = db.query(AppSetting).filter(AppSetting.key.in_(keys)).all()
     branding = {row.key: (row.value or "").strip() for row in rows}

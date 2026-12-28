@@ -10,15 +10,15 @@ from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from typing import Literal
 from app.models.affiliates import Affiliate
-from app.models.affiliate_tracking import AffiliateConversion
-from app.services.report_records import eligible_report_bookings, latest_records, record_status
+from app.models.affiliate_tracking import AffiliateConversion, AffiliatePayout, AffiliatePayoutItem
+from app.services.report_records import eligible_report_agent, eligible_report_bookings, latest_records, record_status
 from app.models.agents import Agent
 from app.models.audit import AuditLog
 from app.services.audit import log_audit
@@ -373,16 +373,27 @@ def _report_amount(booking, value, source, target):
     settlement = (booking.supplier_currency or payer).upper()
     if not value or source == target:
         return Decimal(_money(value))
-    if booking.exchange_rate and booking.exchange_rate > 0:
+    if settlement != payer and booking.exchange_rate and booking.exchange_rate > 0:
         rate = Decimal(str(booking.exchange_rate))
         if source == settlement and target == payer:
             return Decimal(_money(value * rate))
         if source == payer and target == settlement:
             return Decimal(_money(value / rate))
+        if source == settlement:
+            # Match the portal formatter for a third display currency. Keep
+            # the locked settlement-to-checkout leg before the live conversion.
+            value, source = value * rate, payer
     try:
         return convert_amount(value, source, target)[0]
     except ValueError as exc:
         raise HTTPException(422, "Exchange rate unavailable for the selected report currency.") from exc
+
+
+def _receipt_commission(booking, rate, currency):
+    total = booking.final_amount if booking.final_amount is not None else booking.total_cost
+    receipts = max(Decimal(0), min(total or 0, booking.amount_paid or 0))
+    commission = Decimal(_money(receipts * rate / Decimal(100)))
+    return _report_amount(booking, commission, booking.currency, currency)
 
 
 def _report_values(db, audience, bookings, currency="USD"):
@@ -392,10 +403,35 @@ def _report_values(db, audience, bookings, currency="USD"):
     from app.services.bookings import _balance_due_date, commission_before_cap
     ids = [b.id for b in bookings]
     ledgers = {}
+    held_conversions = set()
     invoices = {}
     if ids and audience != "customer":
         model = {"supplier": SupplierLedger, "agent": AgentLedger, "affiliate": AffiliateConversion}[audience]
-        ledgers = {item.booking_id: item for item in db.query(model).filter(model.booking_id.in_(ids)).order_by(model.id)}
+        ledger_query = db.query(model).filter(model.booking_id.in_(ids))
+        if audience == "supplier":
+            # Match the booking detail even if there are ledgers for a previous supplier.
+            ledger_query = ledger_query.join(Booking, Booking.id == model.booking_id).filter(
+                model.supplier_id == Booking.supplier_id
+            )
+        ledgers = {item.booking_id: item for item in ledger_query.order_by(model.id)}
+    # Use the same pending referral amount for earnings and Tourvaa revenue
+    # in every audience, without changing the historical booking or wallet.
+    conversions = {}
+    referred = [b.id for b in bookings if b.affiliate_id]
+    if audience == "affiliate":
+        conversions = ledgers
+    elif referred:
+        conversions = {item.booking_id: item for item in db.scalars(
+            select(AffiliateConversion).where(AffiliateConversion.booking_id.in_(referred))
+            .order_by(AffiliateConversion.id)
+        )}
+    if conversions:
+        held_conversions = set(db.scalars(
+            select(AffiliatePayoutItem.conversion_id).join(AffiliatePayout).where(
+                AffiliatePayoutItem.conversion_id.in_([item.id for item in conversions.values()]),
+                AffiliatePayout.status.in_(("requested", "approved", "processing", "paid")),
+            )
+        ))
     if ids and audience in ("agent", "affiliate", "customer"):
         invoices = {item.booking_id: item for item in db.query(Invoice).filter(Invoice.booking_id.in_(ids)).order_by(Invoice.id)}
     now = utcnow()
@@ -410,10 +446,20 @@ def _report_values(db, audience, bookings, currency="USD"):
         else:
             pending = _report_amount(b, b.amount_pending, b.currency, currency)
         revenue = _report_amount(b, b.tourvaa_net_revenue if b.tourvaa_net_revenue is not None else b.tourvaa_gross_revenue, settlement, currency)
+        referral = conversions.get(b.id)
+        pending_referral = None
+        if (referral and referral.affiliate_id == b.affiliate_id and referral.status == "pending"
+                and referral.commission_percentage and referral.id not in held_conversions):
+            pending_referral = _receipt_commission(b, referral.commission_percentage, currency)
+            if (b.tourvaa_net_revenue is not None and b.affiliate_commission_amount is not None
+                    and b.affiliate_commission_amount == referral.commission_amount
+                    and referral.currency == settlement):
+                before_referral = b.tourvaa_net_revenue + b.affiliate_commission_amount
+                revenue = _report_amount(b, before_referral, settlement, currency) - pending_referral
         completed = b.booking_status == "completed"
         capped = False
         earnings = commission_paid = outstanding = commission_due = overdue = Decimal(0)
-        if pending and audience in ("agent", "affiliate", "customer"):
+        if pending > 0 and audience in ("agent", "affiliate", "customer"):
             invoice = invoices.get(b.id)
             due = b.payment_due_date or (invoice.balance_due_date if invoice and invoice.balance_due_date != b.tour_start_date else None)
             due = due or _balance_due_date(db, b) or (invoice.balance_due_date if invoice else None)
@@ -429,7 +475,22 @@ def _report_values(db, audience, bookings, currency="USD"):
             earnings = paid
         else:
             entry = ledgers.get(b.id)
-            if entry and getattr(entry, f"{audience}_id") == getattr(b, f"{audience}_id") and entry.status not in ("refunded", "reversed", "void"):
+            # Pending legacy ledgers can contain a full reservation estimate.
+            # Apply the locked ID rate to receipts in checkout currency exactly
+            # once. Never recalculate issued payouts or fixed agreements.
+            open_agent = audience == "agent" and (
+                entry is None or (entry.agent_id == b.agent_id and entry.status == "pending" and not entry.amount_paid)
+            )
+            if audience == "affiliate" and pending_referral is not None:
+                earnings = outstanding = pending_referral
+                commission_due = earnings if is_booking_payout_eligible(b, now=now) else Decimal(0)
+            elif open_agent and b.agent_commission_percentage is not None:
+                earnings = outstanding = _receipt_commission(b, b.agent_commission_percentage, currency)
+                commission_due = earnings if completed else Decimal(0)
+            elif open_agent and not b.amount_paid:
+                # A fixed reservation quote is not yet earned either.
+                earnings = Decimal(0)
+            elif entry and getattr(entry, f"{audience}_id") == getattr(b, f"{audience}_id") and entry.status not in ("refunded", "reversed", "void"):
                 earnings = _report_amount(b, entry.commission_amount, entry.currency, currency)
                 capped = commission_before_cap(
                     b, entry.eligible_amount if audience == "affiliate" else b.agent_commission_base_amount,
@@ -442,7 +503,7 @@ def _report_values(db, audience, bookings, currency="USD"):
                         if entry.amount_pending and entry.commission_amount == entry.amount_paid + entry.amount_pending
                         else _report_amount(b, entry.amount_pending, entry.currency, currency)
                     )
-                    commission_due = outstanding if completed else Decimal(0)
+                    commission_due = max(Decimal(0), outstanding) if completed and entry.status != "paid" else Decimal(0)
                 else:
                     commission_paid = earnings if entry.status == "paid" else Decimal(0)
                     outstanding = earnings - commission_paid
@@ -467,6 +528,8 @@ def _audience_rows(db, audience: str, entity_id: int | None, params: dict, actor
     bookings = _report_bookings(db, audience, entity_id, params)
     model, field = AUDIENCES[audience]
     query = db.query(model)
+    if audience == "agent":
+        query = query.filter(eligible_report_agent())
     if audience in ("supplier", "agent"):
         query = query.options(joinedload(model.user))
     if entity_id:
@@ -510,6 +573,12 @@ def agent_report(params: dict = Depends(_period_params), db: Session = Depends(g
     return {"status": "success", "data": _audience_rows(db, "agent", None, params, current_user)}
 
 
+@router.get("/affiliates")
+def affiliate_report(params: dict = Depends(_period_params), db: Session = Depends(get_db),
+                     current_user: User = Depends(require_any_permission("reports.view", "reports.admin"))):
+    return {"status": "success", "data": _audience_rows(db, "affiliate", None, params, current_user)}
+
+
 @router.get("/customers")
 def customer_report(params: dict = Depends(_period_params), db: Session = Depends(get_db),
                     current_user: User = Depends(require_any_permission("reports.view", "reports.admin"))):
@@ -526,7 +595,7 @@ def audience_options(
     if audience == "supplier":
         rows = db.query(Supplier.id, Supplier.supplier_name).order_by(Supplier.supplier_name.asc()).all()
     elif audience == "agent":
-        rows = db.query(Agent.id, Agent.agent_name).order_by(Agent.agent_name.asc()).all()
+        rows = db.query(Agent.id, Agent.agent_name).filter(eligible_report_agent()).order_by(Agent.agent_name.asc()).all()
     elif audience == "affiliate":
         rows = db.query(Affiliate.id, Affiliate.name).order_by(Affiliate.name.asc()).all()
     elif audience == "customer":
@@ -574,6 +643,8 @@ def audience_report_detail(
     records = latest_records(db, audience, [b.id for b in bookings])
 
     identity_rows = _audience_rows(db, audience, entity_id, params, current_user, currency)
+    if audience == "agent" and not identity_rows:
+        raise HTTPException(404, "Active approved agent not found.")
     identity = identity_rows[0] if identity_rows else {f"{audience}_id": entity_id, f"{audience}_name": f"{audience.title()} #{entity_id}"}
     totals = {
         "bookings": len(bookings),
@@ -619,6 +690,9 @@ def audience_report_detail(
             "commission_capped": capped,
             "booking_value": money_str(booking_value), "paid": money_str(paid),
             "pending": money_str(pending), "partner_earnings": money_str(partner_earnings),
+            **({"supplier_payable": money_str(values["supplier_payable"])} if audience == "supplier" else {}),
+            "overdue": money_str(values["overdue"]),
+            **({"commission_overdue": money_str(values["commission_overdue"])} if audience in ("agent", "affiliate") else {}),
             "tourvaa_revenue": money_str(tourvaa_revenue),
         })
 
@@ -657,15 +731,16 @@ def audience_report_export(
         ("Bookings", "bookings"), ("Booking Value (USD)", "amount"),
     ]
     if audience == "supplier":
-        columns += [("Completed bookings", "completed_bookings"), ("Net earnings (USD)", "partner_earnings"),
-                    ("Completed value (USD)", "completed_value"), ("Supplier net payable (USD)", "supplier_payable")]
-    if audience in ("agent", "affiliate", "customer"):
-        columns += [("Paid (USD)", "paid"), ("Overdue (USD)", "overdue")]
+        columns += [("Completed bookings", "completed_bookings"), ("Supplier net earnings (USD)", "partner_earnings"),
+                    ("Completed booking value (USD)", "completed_value"), ("Supplier net payable (USD)", "supplier_payable")]
     if audience in ("agent", "affiliate"):
-        columns += [("Commission earned (USD)", "commission_earned"), ("Commission paid (USD)", "commission_paid"),
-                    ("Commission outstanding (USD)", "commission_outstanding"), ("Commission overdue (USD)", "commission_overdue")]
+        columns = [(label, key) for label, key in columns if key not in ("approval_status", "joined_at")]
+        payer = "agent" if audience == "agent" else "customer"
+        columns += [(f"Paid by {payer} (USD)", "paid"), ("Overdue (USD)", "overdue"),
+                    ("Commission earned (USD)", "commission_earned"), ("Commission overdue (USD)", "commission_overdue")]
     elif audience == "customer":
-        columns += [("Pending (USD)", "pending")]
+        columns = [(label, key) for label, key in columns if key not in ("approval_status", "joined_at", "code")]
+        columns += [("Paid (USD)", "paid"), ("Pending (USD)", "pending"), ("Overdue (USD)", "overdue")]
 
     columns = [(label.replace("(USD)", f"({currency})"), key) for label, key in columns]
     total_bookings = sum(int(row.get("bookings") or 0) for row in rows)
@@ -680,12 +755,25 @@ def audience_report_export(
         ("Generated", utcnow().strftime("%d %b %Y, %H:%M UTC")),
     ]
     basename = f"{audience}-report-{start_date or 'all'}-{end_date or 'all'}"
+    audience_totals = []
+    if audience == "supplier":
+        audience_totals.append(("Completed bookings", sum(row["completed_bookings"] for row in rows)))
+        for label, key in (("Supplier net earnings", "partner_earnings"),
+                           ("Completed booking value", "completed_value"),
+                           ("Supplier net payable", "supplier_payable")):
+            total = sum(Decimal(str(row[key])) for row in rows)
+            audience_totals.append((label, f"{currency} {total:,.2f}"))
+
+    if audience in ("agent", "affiliate", "customer"):
+        for label, key in columns[-3 if audience == "customer" else -4:]:
+            total = sum(Decimal(str(row[key])) for row in rows)
+            audience_totals.append((label.split(" (")[0], f"{currency} {total:,.2f}"))
 
     if format == "csv":
         text_buffer = io.StringIO()
         writer = csv.writer(text_buffer)
         writer.writerow([title])
-        for label, value in metadata:
+        for label, value in metadata + audience_totals:
             writer.writerow([label, value])
         writer.writerow([])
         writer.writerow([label for label, _ in columns])
@@ -707,7 +795,11 @@ def audience_report_export(
         for index, (label, value) in enumerate(metadata, start=3):
             sheet.cell(index, 1, label).font = Font(bold=True, color="475467")
             sheet.cell(index, 2, value)
+        for index, (label, value) in enumerate(audience_totals, start=3):
+            sheet.cell(index, 4, label).font = Font(bold=True, color="475467")
+            sheet.cell(index, 5, value)
         header_row = 10
+        sheet.row_dimensions[header_row].height = 45
         for column_index, (label, _) in enumerate(columns, start=1):
             cell = sheet.cell(header_row, column_index, label)
             cell.font = Font(bold=True, color="FFFFFF")
@@ -753,10 +845,16 @@ def audience_report_export(
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
             ]),
         ))
+        if audience_totals:
+            story.append(Spacer(1, 3 * mm))
+            story.append(Table([[
+                Paragraph(f"<b>{label}</b><br/>{value}", meta_style) for label, value in audience_totals
+            ]], colWidths=[66 * mm] * 4))
         story.append(Spacer(1, 6 * mm))
-        table_data = [[Paragraph(f"<b>{escape(label)}</b>", cell_style) for label, _ in columns]]
+        header_style = ParagraphStyle("report-header", parent=cell_style, textColor=colors.white)
+        table_data = [[Paragraph(f"<b>{escape(label)}</b>", header_style) for label, _ in columns]]
         for row in rows:
-            table_data.append([Paragraph(escape(str(row.get(key, "") or "-")), cell_style) for _, key in columns])
+            table_data.append([Paragraph(escape(str(row[key] if row.get(key) not in (None, "") else "-")), cell_style) for _, key in columns])
         table = Table(table_data, colWidths=[277 * mm / len(columns)] * len(columns), repeatRows=1)
         table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#344054")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#D0D5DD")), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
         story.append(table)
@@ -1328,6 +1426,7 @@ REPORT_FETCHERS = {
     "cancellations": lambda db, params, actor: cancellations(params, db, actor)["data"],
     "suppliers": lambda db, params, actor: supplier_report(params, db, actor)["data"],
     "agents": lambda db, params, actor: agent_report(params, db, actor)["data"],
+    "affiliates": lambda db, params, actor: affiliate_report(params, db, actor)["data"],
     "customers": lambda db, params, actor: customer_report(params, db, actor)["data"],
     "booking-report": lambda db, params, actor: booking_detail_report(
         params, params.get("booking_status", ""), params.get("payment_status", ""),
@@ -1361,6 +1460,7 @@ REPORT_LABELS = {
     "cancellations": "Cancellations Summary",
     "suppliers": "Suppliers Summary",
     "agents": "Agent Report",
+    "affiliates": "Affiliate Report",
     "customers": "Customer Report",
     "booking-report": "Booking Report",
     "sales-revenue-report": "Sales and Revenue Report",
@@ -1379,7 +1479,7 @@ REPORT_LABELS = {
 # portals and must not be bundled into an administrator export.
 ADMIN_WORKBOOK_REPORTS = (
     "summary", "bookings", "payments", "pending-payments", "overdue-payments",
-    "country-wise", "cancellations", "suppliers", "agents", "customers",
+    "country-wise", "cancellations", "suppliers", "agents", "affiliates", "customers",
     "booking-report", "sales-revenue-report", "payment-report", "supplier-report",
     "supplier-payout-report", "tour-performance-report", "cancellation-refund-report",
 )

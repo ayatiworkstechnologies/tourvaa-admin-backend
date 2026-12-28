@@ -209,6 +209,15 @@ def _apply_link_fields(link: AffiliateLink, data: AffiliateLinkCreate, *, tour, 
         link.attribution_window_days = 30
 
 
+def _notify_new_link(db: Session, aff: Affiliate | None, link: AffiliateLink):
+    if aff and aff.user_id:
+        enqueue_notification(
+            db, user_id=aff.user_id, notification_type="affiliate_link_created",
+            title="New referral link", message="Tourvaa created a new referral link for you. View it in My Links.",
+            entity_type="affiliate_link", entity_id=link.id, event_key="affiliate_link_created",
+        )
+
+
 def create_link(db: Session, affiliate_id: int, data: AffiliateLinkCreate, actor: User, *, is_admin: bool = True) -> dict:
     from app.models.cms import Tour
 
@@ -233,12 +242,8 @@ def create_link(db: Session, affiliate_id: int, data: AffiliateLinkCreate, actor
     _apply_link_fields(link, data, tour=tour, is_admin=is_admin)
     db.add(link)
     db.flush()
-    if is_admin and aff.user_id:
-        enqueue_notification(
-            db, user_id=aff.user_id, notification_type="affiliate_link_created",
-            title="New referral link", message="Tourvaa created a new referral link for you. View it in My Links.",
-            entity_type="affiliate_link", entity_id=link.id, event_key="affiliate_link_created",
-        )
+    if is_admin:
+        _notify_new_link(db, aff, link)
     log_audit(db, actor=actor, action="create_affiliate_link", entity_type="affiliate_link", entity_id=link.id, new_values=_s_link(link))
     db.commit()
     return _s_link(link)
@@ -371,8 +376,8 @@ def duplicate_link(db: Session, link_id: int, actor: User, *, campaign_name: Opt
         status="active", created_by=getattr(actor, "id", None),
     )
     db.add(clone)
-    db.commit()
-    db.refresh(clone)
+    db.flush()
+    _notify_new_link(db, source.affiliate, clone)
     log_audit(db, actor=actor, action="duplicate_affiliate_link", entity_type="affiliate_link", entity_id=clone.id, old_values={"source_link_id": source.id}, new_values=_s_link(clone))
     db.commit()
     return _s_link(clone)

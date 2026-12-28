@@ -12,7 +12,7 @@ from app.schemas.affiliates import (
     AffiliateUpdate,
 )
 from app.services.affiliates import (
-    AFFILIATE_DOCUMENT_TYPES,
+    affiliate_consent_rate,
     accept_affiliate_commission,
     activate_affiliate,
     approve_affiliate,
@@ -47,6 +47,7 @@ def my_affiliate(db: Session = Depends(get_db), current_user: User = Depends(get
         raise HTTPException(status_code=404, detail="Affiliate profile not found")
     from app.models.audit import AuditLog
     data = serialize_affiliate(affiliate, mask_bank_details=True)
+    data["consent_rate"] = str(affiliate_consent_rate(db, affiliate))
     data["verification_submitted"] = affiliate.approval_status == "pending" and db.query(AuditLog.id).filter_by(
         entity_type="affiliate", entity_id=affiliate.id, action="submit_affiliate_verification"
     ).first() is not None
@@ -85,13 +86,7 @@ def request_my_bank_detail_edit(request: Request, db: Session = Depends(get_db),
 
 @router.get("/document-requirements")
 def affiliate_document_requirements(_current_user: User = Depends(get_current_user)):
-    return {
-        "status": "success",
-        "data": [
-            {"document_type": key, **metadata}
-            for key, metadata in AFFILIATE_DOCUMENT_TYPES.items()
-        ],
-    }
+    return {"status": "success", "data": []}
 
 
 @router.post("/submit-verification")

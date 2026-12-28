@@ -31,6 +31,26 @@ ADMIN = SimpleNamespace(id=99, role=SimpleNamespace(slug="admin"))
 PERIOD = {"start": None, "end": None}
 
 
+def test_search_country_and_currency_activation_are_independent(db):
+    from app.routers.public import public_countries
+    from app.schemas.cms import CountryPayload, CurrencyPayload
+    from app.services import cms
+
+    country = CountryPayload(country_name="Singapore", country_code="SG", currency_code="sgd")
+    currency = CurrencyPayload(name="Singapore dollar", code="sgd", symbol="$")
+    cid = cms.save_country(db, country, ADMIN)["id"]
+    uid = cms.save_currency(db, currency, ADMIN)["id"]
+    assert public_countries(True, db)["items"][0]["country_code"] == "SG"
+    assert cms.save_country(db, country, ADMIN, country_id=cid)["status"] == "inactive"
+    assert not public_countries(False, db, True)["items"]
+    cms.save_country(db, country.model_copy(update={"status": "active"}), ADMIN, country_id=cid)
+    assert public_countries(False, db, True)["items"][0]["currency_code"] == "SGD"
+    cms.save_currency(db, currency.model_copy(update={"status": "inactive"}), ADMIN, currency_id=uid)
+    assert cms.save_currency(db, currency, ADMIN, currency_id=uid)["status"] == "inactive"
+    assert not public_countries(False, db, True)["items"]
+    assert public_countries(True, db)["items"]
+
+
 @pytest.fixture
 def db(monkeypatch):
     engine = create_engine("sqlite://")
@@ -92,6 +112,78 @@ def test_reserve_estimate_then_net_captures_and_refunds(db):
     assert ledger.amount_pending == Decimal("103.91")
 
 
+def test_agent_report_converts_open_commission_from_receipts_once(db, monkeypatch):
+    from app.models.agent_ledger import AgentLedger
+    from app.services import currency
+
+    row = booking(db, "completed", "1259.67", "2280", "NZD")
+    row.exchange_rate = Decimal("0.541653")
+    row.amount_paid, row.amount_pending = Decimal("400.05"), Decimal("859.62")
+    row.payment_status = "partially_paid"
+    ledger = AgentLedger(agent_id=1, booking_id=row.id, currency="NZD", status="pending",
+                         commission_amount=228, amount_pending=228, commission_percentage=10)
+    db.add(ledger)
+    db.flush()
+    monkeypatch.setattr(currency, "get_usd_rates", lambda: {"rates": {"USD": 1, "NZD": 2, "EUR": 0.8}})
+    for code, value, earned in [("USD", "1259.67", "40.01"), ("NZD", "2325.60", "73.87"),
+                                ("EUR", "1007.74", "32.01")]:
+        result = reports.audience_report("agent", 1, PERIOD, db, ADMIN, code)["data"][0]
+        detail = reports.audience_report_detail("agent", 1, PERIOD, db, ADMIN, code)["data"]
+        line = detail["bookings"][0]
+        assert line["currency"] == code
+        assert result["amount"] == detail["summary"]["booking_value"] == line["booking_value"] == value
+        assert result["commission_earned"] == result["commission_overdue"] == earned
+        assert detail["summary"]["partner_earnings"] == line["partner_earnings"] == earned
+        assert Decimal(line["paid"]) + Decimal(line["pending"]) == Decimal(value)
+    assert ledger.commission_amount == 228
+    assert reports._report_amount(row, 228, "NZD", "EUR") == Decimal("98.80")
+
+
+def test_agent_report_excludes_ineligible_agents_and_separates_overdue_balances(db):
+    from app.models.agent_ledger import AgentLedger
+
+    for status, approval in (("inactive", "approved"), ("active", "rejected"), ("active", "pending")):
+        agent = Agent(agent_name="Excluded", status=status, approval_status=approval)
+        db.add(agent)
+        db.flush()
+        excluded = booking(db)
+        excluded.agent_id = agent.id
+        db.flush()
+        assert not reports.audience_report("agent", agent.id, PERIOD, db, ADMIN)["data"]
+        with pytest.raises(HTTPException) as error:
+            reports.audience_report_detail("agent", agent.id, PERIOD, db, ADMIN)
+        assert error.value.status_code == 404
+        with pytest.raises(HTTPException) as error:
+            reports.update_report_status(excluded.id, reports.ReportStatus(
+                audience="agent", party_id=agent.id, status="paid", reference="REF"), None, db, ADMIN)
+        assert error.value.status_code == 409
+    booking(db, "cancelled")
+    done = booking(db, "completed", "100", "100")
+    done.amount_paid, done.amount_pending = 100, 0
+    future = booking(db, "confirmed", "200", "200")
+    future.amount_paid, future.amount_pending = 50, 150
+    future.payment_due_date = utcnow() - timedelta(days=1)
+    reserve = booking(db, "confirmed", "300", "300")
+    reserve.payment_due_date = utcnow() + timedelta(days=1)
+    for row, amount, paid in [(done, 10, 3), (future, 5, 0), (reserve, 30, 0)]:
+        db.add(AgentLedger(booking_id=row.id, agent_id=1, commission_amount=amount,
+                           currency="USD", amount_paid=paid, amount_pending=amount-paid,
+                           status="partial" if paid else "pending"))
+    db.flush()
+    assert [r["id"] for r in reports.audience_options("agent", db, ADMIN)["data"]] == [1]
+    rows = reports.audience_report("agent", None, PERIOD, db, ADMIN)["data"]
+    assert len(rows) == 1
+    result = rows[0]
+    assert result["bookings"] == 3 and result["amount"] == "600.00"
+    assert result["paid"] == result["overdue"] == "150.00"
+    assert result["commission_earned"] == "15.00"
+    assert result["commission_overdue"] == "7.00"
+    detail = reports.audience_report_detail("agent", 1, PERIOD, db, ADMIN)["data"]
+    assert {r["booking_id"]: r["commission_overdue"] for r in detail["bookings"]} == {
+        done.id: "7.00", future.id: "0.00", reserve.id: "0.00",
+    }
+
+
 def test_supplier_report_uses_saved_pair_and_excludes_cancelled(db):
     db.get(Supplier, 1).commission_percentage = 20
     row = booking(db, "completed", "100", "200", "NZD")
@@ -105,8 +197,25 @@ def test_supplier_report_uses_saved_pair_and_excludes_cancelled(db):
         assert detail["bookings"][0]["booking_id"] == row.id
 
 
-def test_due_date_fallback_and_overdue(db):
+def test_supplier_report_distinguishes_all_earnings_from_completed_payable(db):
+    db.get(Supplier, 1).commission_percentage = 20
+    done = booking(db, "completed", "100", "200", "NZD")
+    future = booking(db, "confirmed", "50", "100", "NZD")
+    booking(db, "cancelled", "200", "400", "NZD")
+    report = reports.audience_report_detail("supplier", 1, PERIOD, db, ADMIN, "NZD")["data"]
+    row = report["identity"]
+    assert (row["bookings"], row["completed_bookings"]) == (2, 1)
+    assert (row["amount"], row["completed_value"]) == ("300.00", "200.00")
+    assert (row["partner_earnings"], row["supplier_payable"]) == ("240.00", "160.00")
+    assert {item["booking_id"]: item["supplier_payable"] for item in report["bookings"]} == {
+        done.id: "160.00", future.id: "0.00",
+    }
+
+
+@pytest.mark.parametrize("method", ["pay_later", "credit", "bank_transfer"])
+def test_due_date_fallback_and_overdue(db, method):
     row = booking(db)
+    row.agent_payment_method = method
     row.tour_id = 42
     row.tour_start_date = datetime(2027, 5, 3)
     db.add(Invoice(booking_id=row.id, balance_due_date=row.tour_start_date))
@@ -144,6 +253,84 @@ def test_agent_traveller_does_not_owe_or_accept_customer_payment_notes(db):
     assert direct.amount_paid == 0
 
 
+def test_customer_report_reconciles_bookings_and_keeps_manual_status_private(db):
+    customer = SimpleNamespace(id=35, role=SimpleNamespace(slug="customer"))
+    db.get(Customer, 1).user_id = customer.id
+    booking(db)  # Traveller on an Agent booking, not the payer.
+    for state in ("cancelled", "confirmed"):
+        row = booking(db, state, "100", "200", "NZD")
+        row.booking_source, row.agent_id, row.agent_payment_method = "customer", None, None
+        row.payment_due_date = utcnow() - timedelta(days=1)
+        row.amount_paid, row.amount_pending = Decimal("25"), Decimal("75")
+        row.tourvaa_net_revenue = Decimal("12.34")
+        row.payment_status = "partially_paid"
+    db.flush()
+    for status in ("overdue", "paid", "pending"):
+        reports.update_report_status(row.id, reports.ReportStatus(
+            audience="customer", party_id=1, status=status, reference="PRIVATE"), None, db, ADMIN)
+        listed = bookings.get_bookings(db, actor=customer)["items"]
+        assert next(item for item in listed if item["id"] == row.id)["report_records"] == {"customer": {"status": status}}
+        assert bookings.get_booking_detail(db, row.id, customer)["report_records"] == {"customer": {"status": status}}
+        report = reports.audience_report_detail("customer", 1, PERIOD, db, ADMIN, "NZD")["data"]
+        assert report["summary"]["bookings"] == 1
+        line, = report["bookings"]
+        assert line["recorded_payment"]["status"] == status
+        assert line["payment_status"] == "partially_paid"
+        assert report["identity"]["amount"] == report["summary"]["booking_value"] == line["booking_value"] == "200.00"
+        for key, expected in (("paid", "50.00"), ("pending", "150.00"), ("tourvaa_revenue", "12.34")):
+            assert report["identity"][key] == report["summary"][key] == line[key] == expected
+        assert report["identity"]["overdue"] == line["overdue"] == "150.00"
+
+
+def test_supplier_report_status_reaches_lists_and_detail_without_settlement(db):
+    supplier = SimpleNamespace(id=41, role=SimpleNamespace(slug="supplier"))
+    db.get(Supplier, 1).user_id = supplier.id
+    row = booking(db, "completed")
+    for status in ("overdue", "paid", "pending"):
+        data = reports.ReportStatus(audience="supplier", party_id=1, status=status, reference="REF-17")
+        reports.update_report_status(row.id, data, None, db, ADMIN)
+        for actor in (supplier, ADMIN):
+            item = bookings.get_bookings(db, actor=actor)["items"][0]
+            assert item["report_records"] == {"supplier": {"status": status}}
+        detail = bookings.get_booking_detail(db, row.id, supplier)
+        assert detail["report_records"] == {"supplier": {"status": status}}
+        assert detail["supplier_payment_summary"]["payment_status"] == "pending"
+        report = reports.audience_report_detail("supplier", 1, PERIOD, db, ADMIN)["data"]
+        assert report["bookings"][0]["recorded_payment"]["status"] == status
+        assert report["bookings"][0]["recorded_payment"]["reference"] == "REF-17"
+    assert not db.query(Payment).count()
+    other = Supplier(supplier_name="Other", user_id=42)
+    db.add(other)
+    db.flush()
+    row.supplier_id = other.id
+    db.flush()
+    assert "report_records" not in bookings.get_bookings(db, actor=ADMIN)["items"][0]
+
+
+def test_agent_report_status_in_booking_lists_and_detail_is_private(db):
+    owner = SimpleNamespace(id=20, role=SimpleNamespace(slug="agent"))
+    row = booking(db)
+    initial = (row.payment_status, row.amount_paid, row.amount_pending, row.agent_commission_amount)
+    reports.update_report_status(row.id, reports.ReportStatus(
+        audience="supplier", party_id=1, status="paid", reference="SUP-17"), None, db, ADMIN)
+    for status in ("overdue", "paid", "pending"):
+        reports.update_report_status(row.id, reports.ReportStatus(
+            audience="agent", party_id=1, status=status, reference="AG-17"), None, db, ADMIN)
+        expected = {"agent": {"status": status}}
+        assert bookings.get_bookings(db, actor=owner)["items"][0]["report_records"] == expected
+        assert bookings.get_booking_detail(db, row.id, owner)["report_records"] == expected
+        assert bookings.get_bookings(db, actor=ADMIN)["items"][0]["report_records"] == {
+            **expected, "supplier": {"status": "paid"},
+        }
+        assert (row.payment_status, row.amount_paid, row.amount_pending, row.agent_commission_amount) == initial
+    other = Agent(agent_name="New agency", user_id=21, status="active", approval_status="approved")
+    db.add(other)
+    db.flush()
+    row.agent_id = other.id
+    db.flush()
+    assert "agent" not in bookings.get_bookings(db, actor=ADMIN)["items"][0]["report_records"]
+
+
 def test_report_status_is_audited_idempotent_and_private(db):
     row = booking(db)
     data = reports.ReportStatus(audience="agent", party_id=1, status="paid", reference="  ACC-12 ")
@@ -167,6 +354,36 @@ def test_report_status_is_audited_idempotent_and_private(db):
     data.party_id = 2
     with pytest.raises(HTTPException):
         reports.update_report_status(row.id, data, None, db, ADMIN)
+
+
+def test_affiliate_report_uses_receipts_for_pending_percentage_and_preserves_paid(db):
+    partner = Affiliate(name="Partner", email="affiliate@example.test", status="active",
+                        approval_status="approved", commission_percentage=3)
+    db.add(partner)
+    db.flush()
+    row = booking(db, "confirmed", "20.93", "20.93")
+    row.booking_source, row.agent_id, row.affiliate_id = "customer", None, partner.id
+    row.amount_paid, row.amount_pending = Decimal("6.28"), Decimal("14.65")
+    row.tourvaa_net_revenue = Decimal("-1887.43")
+    row.affiliate_commission_amount = Decimal("61.56")
+    row.payment_status = "partially_paid"
+    conversion = AffiliateConversion(booking_id=row.id, affiliate_id=partner.id, link_id=1,
+        currency="USD", commission_percentage=3, commission_amount=Decimal("61.56"),
+        eligible_amount=2052, status="pending")
+    db.add(conversion)
+    db.flush()
+    assert "affiliates" in reports.ADMIN_WORKBOOK_REPORTS
+    summary = reports.affiliate_report(PERIOD, db, ADMIN)["data"][0]
+    detail = reports.audience_report_detail("affiliate", partner.id, PERIOD, db, ADMIN)["data"]
+    assert summary["commission_earned"] == detail["bookings"][0]["partner_earnings"] == "0.19"
+    assert detail["bookings"][0]["commission_overdue"] == "0.00"
+    customer = reports.audience_report_detail("customer", 1, PERIOD, db, ADMIN)["data"]
+    assert customer["summary"]["tourvaa_revenue"] == detail["summary"]["tourvaa_revenue"] == "-1826.06"
+    assert row.tourvaa_net_revenue == Decimal("-1887.43")
+    assert conversion.commission_amount == Decimal("61.56")
+    conversion.status = "paid"
+    db.flush()
+    assert reports.affiliate_report(PERIOD, db, ADMIN)["data"][0]["commission_paid"] == "61.56"
 
 
 def test_affiliate_link_commission_and_report(db):
@@ -290,12 +507,15 @@ def test_confirmation_uses_admin_palette_and_footer(db, tmp_path, monkeypatch, s
     for key, value in {
         "invoice_header_color": "#FF0000", "invoice_primary_color": "#00FF00",
         "invoice_accent_color": "#0000FF", "invoice_footer_legal": "Test legal footer",
+        "invoice_header_layout": "brand_name", "invoice_brand_tagline": "Custom brand tagline",
+        "invoice_footer_thanks": "Custom thank you",
     }.items():
         db.add(AppSetting(key=key, value=value, label=key))
     db.flush()
     path, _ = confirmation_receipts.generate_confirmation_receipt(db, row.id)
     data = path.read_bytes()
     assert b"Test legal footer" in data
+    assert b"Custom brand tagline" in data and b"Custom thank you" in data
     assert b"1 0 0 rg" in data  # Header fill
     assert b"0 1 0 rg" in data  # Link text
     assert b"0 0 1 RG" in data  # Accent rule
@@ -356,13 +576,45 @@ def test_agent_id_rate_can_exceed_platform_share(db):
     assert row.agent_commission_amount == Decimal("113.91")
 
 
+def test_admin_duplicate_link_notifies_the_same_affiliate_once_per_link(db):
+    user = User(name="Affiliate", email="links@example.test")
+    db.add(user)
+    db.flush()
+    partner = Affiliate(name="Partner", user_id=user.id, email=user.email)
+    db.add(partner)
+    db.flush()
+    affiliate_links.create_link(AffiliateLinkAdminCreate(
+        affiliate_id=partner.id, link_type="custom", destination_url="/tours"), db, ADMIN)
+    original = db.query(AffiliateLink).one()
+    clone = affiliate_tracking.duplicate_link(db, original.id, ADMIN)
+    notices = db.query(Notification).filter_by(user_id=user.id, notification_type="affiliate_link_created").all()
+    assert len(notices) == 2
+    assert {n.entity_id for n in notices} == {original.id, clone["id"]}
+
+
+@pytest.mark.parametrize("assigned, expected", [(7, 7), (0, 9)])
+def test_affiliate_consent_matches_saved_rate(db, assigned, expected):
+    user = User(name="Affiliate", email="consent@example.test")
+    db.add(user)
+    db.flush()
+    partner = Affiliate(name="Partner", user_id=user.id, email=user.email, commission_percentage=assigned)
+    db.add(partner)
+    db.flush()
+    with patch("app.services.settings.get_affiliate_default_commission", return_value=Decimal(12)), patch(
+        "app.services.settings.get_affiliate_commission_max", return_value=Decimal(9)
+    ):
+        assert Decimal(affiliates.my_affiliate(db, user)["data"]["consent_rate"]) == expected
+        affiliates.accept_my_commission(None, db, user)
+    assert partner.commission_percentage == expected
+
+
 def test_affiliate_can_submit_without_documents(db):
     user = User(name="Affiliate", email="partner@example.test")
     db.add(user)
     db.flush()
     db.add(Affiliate(name="Partner", user_id=user.id, email=user.email, commission_percentage=7))
     db.flush()
-    assert not any(d["required"] for d in affiliates.affiliate_document_requirements(user)["data"])
+    assert affiliates.affiliate_document_requirements(user)["data"] == []
     assert not affiliates.my_affiliate(db, user)["data"]["verification_submitted"]
     with patch("app.utils.notification_triggers.notify_affiliate_submitted_verification"):
         affiliates.submit_my_verification(None, db, user)
@@ -416,10 +668,13 @@ def test_selected_currency_export(db, file_type):
     data = asyncio.run(read())
     if file_type == "csv":
         assert b"Booking Value (NZD)" in data and b"200.00" in data
+        assert b"Supplier net payable,NZD " in data and b"Completed bookings,1" in data
     elif file_type == "xlsx":
         sheet = load_workbook(BytesIO(data)).active
         assert sheet["J10"].value == "Booking Value (NZD)"
         assert Decimal(sheet["J11"].value) == 200
+        assert sheet["D6"].value == "Supplier net payable"
+        assert sheet["E6"].value == f'NZD {sheet["N11"].value}'
     else:
         assert data.startswith(b"%PDF-")
 
@@ -629,8 +884,8 @@ def test_affiliate_id_wins_over_link_and_platform_share(db):
 
 
 def test_affiliate_bank_selection_survives_rejected_paypal_request(db):
-    from app.schemas.affiliate_tracking import AffiliatePayoutMethodCreate
-    from app.services.affiliate_payouts import create_payout_method, list_payout_methods
+    from app.schemas.affiliate_tracking import AffiliatePayoutMethodCreate, AffiliatePayoutMethodUpdate
+    from app.services.affiliate_payouts import create_payout_method, list_payout_methods, update_payout_method
 
     bank = AffiliatePayoutMethodCreate(method_type="bank_transfer", bank_name="Test Bank", is_default=True)
     create_payout_method(db, 1, bank)
@@ -639,6 +894,10 @@ def test_affiliate_bank_selection_survives_rejected_paypal_request(db):
     assert rejected.value.status_code == 422
     methods = list_payout_methods(db, 1)
     assert len(methods) == 1 and methods[0]["is_default"] and methods[0]["bank_name"] == "Test Bank"
+    with pytest.raises(HTTPException) as invalid:
+        update_payout_method(db, 1, methods[0]["id"], AffiliatePayoutMethodUpdate(paypal_email="test@example.test"))
+    assert invalid.value.status_code == 422
+    assert list_payout_methods(db, 1) == methods
 
 def test_combined_contact_editor_preserves_both_blocks_and_rejects_stale_changes(db):
     from app.schemas.website_cms import ContentBlockPayload

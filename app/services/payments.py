@@ -9,6 +9,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.services.audit import log_audit
+from app.services.booking_references import booking_reference_match
 from app.models.bookings import Booking
 from app.models.customers import Customer
 from app.utils.money import as_aware_utc, money, money_str, to_minor_units, utcnow
@@ -407,12 +408,16 @@ def get_payments(db: Session, page: int = 1, limit: int = 20, search: str = "", 
         query = query.filter(Booking.booking_source != "agent")
     if search:
         pattern = f"%{search.strip().lower()}%"
-        query = query.outerjoin(Booking, Booking.id == Payment.booking_id).outerjoin(Customer, Customer.id == Payment.customer_id).filter(
+        if role not in {"supplier", "agent", "customer"}:
+            query = query.outerjoin(Booking, Booking.id == Payment.booking_id)
+        if role != "customer":
+            query = query.outerjoin(Customer, Customer.id == Payment.customer_id)
+        query = query.filter(
             or_(
                 Payment.payment_code.ilike(pattern),
                 Payment.transaction_id.ilike(pattern),
                 Payment.gateway_payment_id.ilike(pattern),
-                Booking.booking_code.ilike(pattern),
+                booking_reference_match(db, search),
                 Customer.full_name.ilike(pattern),
                 Customer.email.ilike(pattern),
             )

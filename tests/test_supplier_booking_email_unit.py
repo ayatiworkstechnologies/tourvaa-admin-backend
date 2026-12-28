@@ -19,8 +19,10 @@ from app.utils import email_templates
         ("NZD", "2052.00", "10", None, "Unavailable"),
     ],
 )
-def test_supplier_assignment_email_uses_saved_net_in_all_template_paths(monkeypatch, currency, gross, commission, net, displayed):
+@pytest.mark.parametrize("ledger_status", [None, "pending", "refunded"])
+def test_supplier_assignment_email_uses_saved_net_in_all_template_paths(monkeypatch, currency, gross, commission, net, displayed, ledger_status):
     db = MagicMock()
+    db.query.return_value.filter_by.return_value.order_by.return_value.first.return_value = None
     booking = SimpleNamespace(
         id=6, booking_code="TVAC-6", tour_name="Fixture Tour", tour_date="2027-05-05",
         customer=SimpleNamespace(full_name="Fixture Customer"), adults_count=3,
@@ -29,6 +31,14 @@ def test_supplier_assignment_email_uses_saved_net_in_all_template_paths(monkeypa
         supplier_gross_amount=Decimal(gross), tourvaa_commission_percentage=Decimal(commission),
         supplier_net_payable=Decimal(net) if net is not None else None,
     )
+    if ledger_status and net is not None:
+        ledger = SimpleNamespace(status=ledger_status, currency=currency, gross_amount=Decimal(gross),
+                                 commission_amount=Decimal(gross)-Decimal(net), net_payable=Decimal(net))
+        db.query.return_value.filter_by.return_value.order_by.return_value.first.return_value = ledger
+        if ledger_status == "pending":
+            booking.supplier_currency, booking.supplier_net_payable = "USD", Decimal("99")
+        else:
+            ledger.net_payable = Decimal("99")
     send = MagicMock()
     monkeypatch.setattr(bookings, "_send_booking_email", send)
     monkeypatch.setattr(notifications, "enqueue_notification", MagicMock())

@@ -303,6 +303,10 @@ def save_country(db: Session, data: CountryPayload, actor: User, request: Reques
     item = get_or_404(db, Country, country_id, "Country") if country_id else Country()
     old = _country(item) if country_id else None
     payload = data.model_dump()
+    # A destination can be searchable without opting into the currency menu.
+    if "status" not in data.model_fields_set:
+        payload["status"] = item.status if country_id else "inactive"
+    payload["currency_code"] = payload["currency_code"].upper()
     # Derive the flag from the ISO-2 code when the caller didn't supply one,
     # so a country added by hand in the admin UI gets the same flag the geo
     # seed would have given it (see cms_geo_seed._flag_from_iso2).
@@ -333,7 +337,11 @@ def list_currencies(db: Session, page: int, limit: int, search: str = ""):
 def save_currency(db: Session, data: CurrencyPayload, actor: User, request: Request | None = None, currency_id: int | None = None):
     item = get_or_404(db, Currency, currency_id, "Currency") if currency_id else Currency()
     old = _currency(item) if currency_id else None
-    for key, value in data.model_dump().items():
+    payload = data.model_dump()
+    if currency_id and "status" not in data.model_fields_set:
+        payload.pop("status", None)
+    payload["code"] = payload["code"].upper()
+    for key, value in payload.items():
         setattr(item, key, value)
     db.add(item)
     db.flush()

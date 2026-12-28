@@ -130,29 +130,22 @@ def get_affiliate(db: Session, affiliate_id: int):
     return get_or_404(db, Affiliate, affiliate_id, "Affiliate")
 
 
-def accept_affiliate_commission(db: Session, affiliate_id: int, actor: User, request: Request | None = None):
-    """Records that the affiliate clicked "Yes" on the post-login commission-
-    consent popup (CommissionConsentModal). Affiliates have no document
-    upload endpoint today, so this just unblocks the portal generally --
-    see affiliate/layout.tsx. Also seeds the admin-configured default rate
-    onto Affiliate.commission_percentage (the real payout field) if it's
-    still at its untouched default of 0 -- self-registration always creates
-    affiliates at 0 (see AffiliateCreate), so without this the accepted
-    rate would just be a display number with no effect on payouts. Skipped
-    if an admin already gave this affiliate a deliberate non-zero rate via
-    update_affiliate before they ever logged in."""
+def affiliate_consent_rate(db: Session, item: Affiliate):
+    """Use the assigned rate, or the capped default for first-time consent."""
     from decimal import Decimal
     from app.services.settings import get_affiliate_commission_max, get_affiliate_default_commission
+
+    assigned = Decimal(str(item.commission_percentage or 0))
+    if item.commission_accepted_at is not None or assigned:
+        return assigned
+    return min(get_affiliate_default_commission(db), get_affiliate_commission_max(db))
+
+
+def accept_affiliate_commission(db: Session, affiliate_id: int, actor: User, request: Request | None = None):
     item = get_affiliate(db, affiliate_id)
     if item.commission_accepted_at is None:
+        item.commission_percentage = affiliate_consent_rate(db, item)
         item.commission_accepted_at = utcnow()
-        if Decimal(str(item.commission_percentage or 0)) == 0:
-            # Settings can be changed independently.  Do not assign a newly
-            # accepting affiliate a default that exceeds the current cap.
-            item.commission_percentage = min(
-                get_affiliate_default_commission(db),
-                get_affiliate_commission_max(db),
-            )
         log_audit(db, actor=actor, action="accept_affiliate_commission", entity_type="affiliate", entity_id=item.id, request=request)
         db.commit()
         db.refresh(item)

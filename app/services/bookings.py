@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.services.audit import log_audit
-from app.services.booking_references import BOOKING_REFERENCE_PREFIXES, allocate_booking_reference
+from app.services.booking_references import BOOKING_REFERENCE_PREFIXES, allocate_booking_reference, booking_reference_match
 from app.services.payments import serialize_payment
 from app.models.bookings import (
     Booking,
@@ -951,10 +951,10 @@ def _balance_due_date(db: Session, booking: Booking):
         return None
     if booking.tour_id is None or booking.tour_start_date is None:
         return None
-    is_agent_reserve = booking.booking_source == "agent" and (
-        booking.agent_payment_method == "pay_later"
-        or (booking.agent_payment_method == "credit" and money(booking.amount_paid or 0) <= 0)
-    )
+    # Match the offline reservation methods used at booking creation.
+    is_agent_reserve = booking.booking_source == "agent" and booking.agent_payment_method in {
+        "pay_later", "credit", "bank_transfer",
+    }
     # A customer booking with nothing paid yet has no deposit, so no balance
     # schedule either -- it's simply unpaid.
     if not is_agent_reserve and money(booking.amount_paid or 0) <= 0:
@@ -2335,7 +2335,7 @@ def get_bookings(db: Session, page: int = 1, limit: int = 20, search: str = "", 
         query = query.filter(Booking.booking_source != "agent")
     if search:
         pattern = f"%{search.strip().lower()}%"
-        query = query.filter(or_(Booking.booking_code.ilike(pattern), Booking.tour_name.ilike(pattern), Booking.country.ilike(pattern), Booking.supplier_name.ilike(pattern)))
+        query = query.filter(or_(booking_reference_match(db, search), Booking.tour_name.ilike(pattern), Booking.country.ilike(pattern), Booking.supplier_name.ilike(pattern)))
     if customer_id:
         query = query.filter(Booking.customer_id == customer_id)
     if payment_status:
@@ -2384,7 +2384,21 @@ def get_bookings(db: Session, page: int = 1, limit: int = 20, search: str = "", 
             query = query.filter(Booking.booking_status.in_(requested_statuses))
     query = query.order_by(Booking.id.asc() if sort_by == "oldest" else Booking.id.desc())
     total = query.count()
-    items = [serialize_booking_for_actor(db, b, actor, detail=False) for b in query.offset((page - 1) * limit).limit(limit).all()]
+    page_rows = query.offset((page - 1) * limit).limit(limit).all()
+    items = [serialize_booking_for_actor(db, b, actor, detail=False) for b in page_rows]
+    from app.services.report_records import is_back_office, latest_records
+    parties = ("supplier", "agent", "customer") if role == "admin" and is_back_office(actor) else (role,)
+    for party in parties:
+        if party not in ("supplier", "agent", "customer"):
+            continue
+        owner_key = f"{party}_id"
+        records = latest_records(db, party, [b.id for b in page_rows if getattr(b, owner_key)])
+        for booking, item in zip(page_rows, items):
+            if party == "customer" and booking.booking_source == "agent":
+                continue
+            entry = records.get(booking.id)
+            if entry and entry["party_id"] == getattr(booking, owner_key):
+                item.setdefault("report_records", {})[party] = {"status": entry["status"]}
     return {"items": items, "total": total, "page": page, "limit": limit, "total_pages": max(1, ceil(total / limit)), "status_counts": status_counts, "awaiting_action_count": awaiting_action_count}
 
 
@@ -3946,8 +3960,15 @@ def _notify_supplier_booking_assigned(
         event_version=event_version,
     )
     if supplier.user and supplier.user.email:
-        currency = supplier_booking_currency(booking)
-        net_payable = booking.supplier_net_payable
+        ledger = db.query(SupplierLedger).filter_by(
+            booking_id=booking.id, supplier_id=supplier.id,
+        ).order_by(SupplierLedger.id.desc()).first()
+        settlement = _supplier_display_amounts({
+            "currency": supplier_booking_currency(booking),
+            "net_payable": booking.supplier_net_payable,
+        }, ledger)
+        currency = settlement["currency"]
+        net_payable = settlement["net_payable"]
         amount = f"{money(net_payable):,.2f}" if net_payable is not None else "Unavailable"
         payable_display = f"{currency} {amount}" if net_payable is not None else amount
         _send_booking_email(

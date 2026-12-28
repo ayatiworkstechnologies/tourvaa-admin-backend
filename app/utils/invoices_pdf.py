@@ -361,7 +361,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     # HEADER: Top Left Title & Subtitle + Top Right Brand Logo
     # -------------------------------------------------------------
     logo_url = inv.get("invoice_logo_url")
-    layout = inv.get("invoice_header_layout") if agent_invoice else None
+    layout = inv.get("invoice_header_layout") if confirmation or agent_invoice else None
     if layout == "brand_name":
         logo_url = None
     logo_flowable = None
@@ -409,7 +409,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
     if not logo_flowable or layout == "both":
         brand_name = escape(str(inv.get("invoice_brand_name") or "TOURVAA")).upper()
         header_right.append(Paragraph(f"<b>{brand_name}</b>", brand_title_style))
-    if agent_invoice and inv.get("invoice_brand_tagline"):
+    if (confirmation or agent_invoice) and inv.get("invoice_brand_tagline"):
         header_right.append(Paragraph(escape(str(inv["invoice_brand_tagline"])), doc_header_meta_style))
 
     header_table = Table([[header_left, header_right]], colWidths=[12.2 * cm, 6.0 * cm])
@@ -858,7 +858,7 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         story.append(Paragraph(pay_html, center_footer_style))
         story.append(Spacer(1, 0.1 * cm))
 
-    if agent_invoice and inv.get("invoice_footer_thanks"):
+    if (confirmation or agent_invoice) and inv.get("invoice_footer_thanks"):
         story.append(Paragraph(escape(str(inv["invoice_footer_thanks"])), center_footer_style))
     if confirmation:
         story.append(Paragraph(contact_html, center_footer_style))

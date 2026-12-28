@@ -54,11 +54,12 @@ def _s_method(r: AffiliatePayoutMethod) -> dict:
 # payout methods
 
 def create_payout_method(db: Session, affiliate_id: int, data: AffiliatePayoutMethodCreate) -> dict:
-    if data.method_type.strip().lower() == "paypal":
+    if data.method_type.strip().lower() != "bank_transfer" or data.paypal_email:
         raise HTTPException(status_code=422, detail="Select bank transfer for affiliate payouts.")
     if data.is_default:
         db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id).update({"is_default": False})
-    method = AffiliatePayoutMethod(affiliate_id=affiliate_id, **data.model_dump())
+    method = AffiliatePayoutMethod(affiliate_id=affiliate_id, method_type="bank_transfer",
+                                   **data.model_dump(exclude={"method_type", "paypal_email"}))
     db.add(method)
     db.commit()
     db.refresh(method)
@@ -66,14 +67,20 @@ def create_payout_method(db: Session, affiliate_id: int, data: AffiliatePayoutMe
 
 
 def list_payout_methods(db: Session, affiliate_id: int) -> list:
-    return [_s_method(r) for r in db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id, AffiliatePayoutMethod.method_type != "paypal").order_by(AffiliatePayoutMethod.id.desc()).all()]
+    return [_s_method(r) for r in db.query(AffiliatePayoutMethod).filter_by(
+        affiliate_id=affiliate_id, method_type="bank_transfer"
+    ).order_by(AffiliatePayoutMethod.id.desc()).all()]
 
 
 def update_payout_method(db: Session, affiliate_id: int, method_id: int, data: AffiliatePayoutMethodUpdate) -> dict:
-    method = db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.id == method_id, AffiliatePayoutMethod.affiliate_id == affiliate_id).first()
+    if data.paypal_email:
+        raise HTTPException(status_code=422, detail="Select bank transfer for affiliate payouts.")
+    method = db.query(AffiliatePayoutMethod).filter_by(
+        id=method_id, affiliate_id=affiliate_id, method_type="bank_transfer"
+    ).first()
     if not method:
         raise HTTPException(status_code=404, detail="Payout method not found")
-    updates = data.model_dump(exclude_unset=True)
+    updates = data.model_dump(exclude_unset=True, exclude={"paypal_email"})
     if updates.get("is_default"):
         db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.affiliate_id == affiliate_id, AffiliatePayoutMethod.id != method_id).update({"is_default": False})
     for key, value in updates.items():
@@ -222,7 +229,9 @@ def request_payout(db: Session, affiliate: Affiliate, data: AffiliatePayoutReque
     if (affiliate.status or "").lower() != "active":
         raise HTTPException(status_code=403, detail="Affiliate account is not active")
 
-    method = db.query(AffiliatePayoutMethod).filter(AffiliatePayoutMethod.id == data.payout_method_id, AffiliatePayoutMethod.affiliate_id == affiliate.id, AffiliatePayoutMethod.method_type != "paypal", AffiliatePayoutMethod.is_active == True).first()  # noqa: E712
+    method = db.query(AffiliatePayoutMethod).filter_by(
+        id=data.payout_method_id, affiliate_id=affiliate.id, method_type="bank_transfer", is_active=True,
+    ).first()
     if not method:
         raise HTTPException(status_code=404, detail="Payout method not found")
 
