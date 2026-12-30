@@ -412,9 +412,15 @@ def test_affiliate_report_uses_receipts_for_pending_percentage_and_preserves_pai
     assert customer["summary"]["tourvaa_revenue"] == detail["summary"]["tourvaa_revenue"] == "-1826.06"
     assert row.tourvaa_net_revenue == Decimal("-1887.43")
     assert conversion.commission_amount == Decimal("61.56")
+    preview = affiliate_tracking.list_conversions(db, partner.id)["items"][0]
+    assert preview["earned_amount"] == "0.19" and preview["receipt_base"] == "6.28"
+    assert preview["commission_amount"] == "61.56"
+    assert bookings._admin_net_revenue(db, row, None) == Decimal("-1826.06")
     conversion.status = "paid"
     db.flush()
     assert reports.affiliate_report(PERIOD, db, ADMIN)["data"][0]["commission_paid"] == "61.56"
+    assert "earned_amount" not in affiliate_tracking.list_conversions(db, partner.id)["items"][0]
+    assert bookings._admin_net_revenue(db, row, None) == row.tourvaa_net_revenue
 
 
 def test_affiliate_link_commission_and_report(db):
@@ -994,3 +1000,162 @@ def test_agent_summary_never_shows_other_owner_or_reversed_payable(db):
     entry.agent_id = 2
     db.flush()
     assert bookings._agent_payment_summary(db, row) is None
+
+
+@pytest.mark.parametrize("field", ["agent_id", "affiliate_id", "supplier_id"])
+def test_booking_edit_cannot_move_financial_owner(db, field):
+    row = booking(db)
+    with pytest.raises(HTTPException) as exc:
+        bookings.update_booking(db, row.id, bookings.BookingUpdate(**{field: 9}), ADMIN)
+    assert exc.value.status_code == 409
+    assert (row.agent_id, row.affiliate_id, row.supplier_id) == (1, None, 1)
+
+
+def test_open_commission_preview_reconciles_all_reports_without_mutation(db):
+    row = booking(db, total="1259.67", base="2280", currency="NZD")
+    row.exchange_rate = Decimal("0.541653")
+    row.agent_commission_amount = Decimal("228")
+    row.tourvaa_gross_revenue, row.tourvaa_net_revenue = Decimal("273.60"), Decimal("45.60")
+    ledger = agent_ledger.create_ledger_entry(db, booking=row, agent_id=1, gross_amount=row.final_amount,
+                                             commission_amount=Decimal("228"), commission_percentage=10)
+    db.flush()
+    db.get(Agent, 1).discount_value = 7
+    db.flush()
+    summary = bookings._agent_payment_summary(db, row)
+    assert summary["checkout_commission"] == "125.97"
+    assert summary["agent_price_after_commission"] == "1133.70"
+    assert summary["commission_amount"] == "232.57"
+    assert summary["commission_payable"] == "0.00"
+    for audience in ("supplier", "agent", "customer"):
+        values = next(reports._report_values(db, audience, [row], "NZD"))[2]
+        assert values["tourvaa_revenue"] == Decimal("273.60")
+        if audience == "agent":
+            assert values["commission_earned"] == 0
+    entry = agent_ledger.get_agent_ledger(db, 1)["items"][0]
+    assert entry["earned_amount"] == entry["earned_pending"] == "0.00"
+    assert ledger.amount_pending == row.agent_commission_amount == 228
+    assert bookings._admin_net_revenue(db, row, summary) == Decimal("273.60")
+    assert row.tourvaa_net_revenue == Decimal("45.60")
+    assert not db.dirty
+
+
+def test_exact_checkout_commission_survives_settlement_rounding(db):
+    row = booking(db, total="100.05", base="2.00", currency="NZD")
+    row.exchange_rate = Decimal("50")
+    for paid in (Decimal(0), row.final_amount):
+        row.amount_paid = paid
+        summary = bookings._agent_payment_summary(db, row)
+        assert summary["checkout_commission"] == "10.01"
+        assert summary["commission_amount"] == "0.20"
+        assert summary["agent_price_after_commission"] == "90.04"
+        assert summary["commission_payable"] == ("0.20" if paid else "0.00")
+        values = next(reports._report_values(db, "agent", [row], "USD"))[2]
+        assert values["commission_earned"] == (Decimal("10.01") if paid else 0)
+
+
+def test_payment_sync_repairs_only_open_ledger_when_snapshot_already_matches(db):
+    row = booking(db)
+    row.amount_paid = Decimal("100")
+    bookings.sync_partner_commissions(db, row)
+    ledger = agent_ledger.create_ledger_entry(db, booking=row, agent_id=1, gross_amount=row.final_amount,
+                                             commission_amount=Decimal("90"), commission_percentage=10)
+    db.flush()
+    bookings.sync_partner_commissions(db, row)
+    assert ledger.commission_amount == ledger.amount_pending == ledger.net_payable == 10
+    ledger.status = "reserved"
+    row.amount_paid = Decimal("200")
+    bookings.sync_partner_commissions(db, row)
+    assert ledger.amount_pending == 10
+    assert bookings._agent_payment_summary(db, row)["commission_payable"] == "10.00"
+
+
+def test_payout_selection_rejects_different_booking_owner(db):
+    from app.models.supplier_ledger import SupplierLedger
+    from app.services import supplier_ledger, affiliate_payouts
+    row = booking(db, "completed")
+    row.completed_at = row.tour_end_date = utcnow() - timedelta(days=10)
+    row.affiliate_id = 1
+    agent = agent_ledger.create_ledger_entry(db, booking=row, agent_id=1, gross_amount=row.final_amount,
+                                            commission_amount=Decimal(20), commission_percentage=10)
+    supplier = SupplierLedger(booking_id=row.id, supplier_id=1, gross_amount=200,
+                              commission_amount=50, net_payable=150, amount_pending=150, currency="USD")
+    referral = AffiliateConversion(booking_id=row.id, affiliate_id=1, link_id=1, commission_amount=5)
+    db.add_all([supplier, referral])
+    db.flush()
+    assert affiliate_payouts._payable_conversions(db, 1) == [referral]
+    row.agent_id = row.supplier_id = row.affiliate_id = 2
+    db.flush()
+    assert not affiliate_payouts._payable_conversions(db, 1)
+    assert bookings._agent_payment_summary(db, row) is None
+    for service, entry in ((agent_ledger, agent), (supplier_ledger, supplier)):
+        with pytest.raises(HTTPException) as exc:
+            service._select_payout_ledgers(db, 1, SimpleNamespace(ledger_ids=[entry.id]))
+        assert exc.value.status_code in (400, 409)
+
+
+def test_checkout_rejects_invalid_referral_but_preserves_an_existing_booking(db):
+    partner = Affiliate(name="Travel", email="affiliate@example.test", status="active",
+                        approval_status="approved", commission_percentage=3)
+    db.add(partner)
+    db.flush()
+    affiliate_links.create_link(AffiliateLinkAdminCreate(
+        affiliate_id=partner.id, link_type="custom", destination_url="/tours"), db, ADMIN)
+    link = db.query(AffiliateLink).one()
+    assert affiliate_tracking.resolve_affiliate_link(db, link.ref_code) == link
+    partner.status = "inactive"
+    assert affiliate_tracking.resolve_affiliate_link(db, link.ref_code) is None
+    partner.status = "active"
+    link.valid_until = utcnow() - timedelta(days=1)
+    db.flush()
+    db.expire(link)
+    assert affiliate_tracking.resolve_affiliate_link(db, link.ref_code) is None
+    with pytest.raises(HTTPException):
+        affiliate_tracking.track_click(db, link.ref_code)
+    row = booking(db, total="20.93")
+    row.booking_source, row.agent_id, row.affiliate_id = "customer", None, partner.id
+    row.affiliate_ref_code, row.amount_paid = link.ref_code, Decimal("6.28")
+    conversion = affiliate_tracking.record_conversion(
+        db, ref_code=link.ref_code, booking_id=row.id, booking_amount=row.amount_paid)
+    assert conversion.commission_amount == Decimal("0.19")
+
+
+def test_agent_statement_does_not_add_different_settlement_currencies(db):
+    for code in ("NZD", "USD"):
+        row = booking(db, "completed", total="100", currency=code)
+        row.amount_paid = Decimal("100")
+        agent_ledger.create_ledger_entry(db, booking=row, agent_id=1, gross_amount=Decimal("100"),
+                                         commission_amount=Decimal("10"), commission_percentage=10)
+    db.flush()
+    statement = agent_ledger.get_agent_statement(db, 1)
+    assert statement["total_commission"] is None
+    assert [(g["currency"], g["total_pending"]) for g in statement["totals_by_currency"]] == [
+        ("NZD", "20.00"), ("USD", "10.00")
+    ]
+
+
+def test_affiliate_payout_rejects_mixed_currency_and_reserved_conversion(db):
+    from app.models.affiliate_tracking import AffiliatePayout, AffiliatePayoutItem
+    rows = []
+    for code in ("USD", "NZD"):
+        row = booking(db, "completed")
+        row.affiliate_id = 1
+        row.tour_end_date = utcnow() - timedelta(days=10)
+        rows.append(AffiliateConversion(booking_id=row.id, link_id=1, affiliate_id=1, commission_amount=10,
+                                        currency=code, status="confirmed"))
+    db.add_all(rows)
+    db.flush()
+    data = SimpleNamespace(affiliate_id=1, conversion_ids=[r.id for r in rows])
+    with pytest.raises(HTTPException) as mixed:
+        affiliate_tracking.create_payout(db, data, ADMIN)
+    assert mixed.value.status_code == 400
+    payout = AffiliatePayout(affiliate_id=1, total_amount=10, currency="USD", status="requested",
+                             payment_method="bank_transfer")
+    db.add(payout)
+    db.flush()
+    db.add(AffiliatePayoutItem(conversion_id=rows[0].id, payout_id=payout.id, amount=10))
+    db.flush()
+    data.conversion_ids = [rows[0].id]
+    with pytest.raises(HTTPException) as held:
+        affiliate_tracking.create_payout(db, data, ADMIN)
+    assert held.value.status_code == 409
+    assert not db.query(AffiliateWalletTransaction).count()

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models.affiliate_tracking import AffiliateAttribution, AffiliateClick, AffiliateLink
-from app.models.affiliates import Affiliate
+from app.services.affiliate_tracking import is_trackable as _is_trackable
 from app.utils.money import utcnow
 
 logger = logging.getLogger(__name__)
@@ -62,20 +62,6 @@ def _destination_with_referral(destination: str, ref_code: str) -> str:
     query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key not in {"ref", "affiliate_redirect"}]
     query.extend((("ref", ref_code), ("affiliate_redirect", "1")))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
-
-
-def _is_trackable(link: AffiliateLink) -> bool:
-    if link.status != "active":
-        return False
-    affiliate = link.affiliate
-    if not affiliate or (affiliate.status or "").lower() != "active":
-        return False
-    now = utcnow()
-    if link.valid_from and link.valid_from > now:
-        return False
-    if link.valid_until and link.valid_until < now:
-        return False
-    return True
 
 
 @router.get("/r/{code}")

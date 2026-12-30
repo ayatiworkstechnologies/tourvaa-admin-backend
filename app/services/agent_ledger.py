@@ -19,7 +19,29 @@ def _payout_code(payout_id: int) -> str:
     return str(payout_id)
 
 
+def _earned_amounts(row: AgentLedger) -> tuple[Decimal, Decimal]:
+    """Read-only earnings for portal views. Keep the original ledger for audit."""
+    from app.services.bookings import eligible_partner_amount, partner_percentage_amount
+    booking = row.booking
+    if row.status == "refunded" or not booking or booking.agent_id != row.agent_id:
+        return money(0), money(0)
+    if row.status == "pending" and not row.amount_paid:
+        if (not booking.amount_paid or booking.payment_status == "refunded"
+                or booking.booking_status in {"cancelled", "expired", "declined", "refunded"}):
+            return money(0), money(0)
+        if (booking.agent_commission_percentage is not None
+                and row.currency == (booking.supplier_currency or booking.currency)):
+            try:
+                base = eligible_partner_amount(booking)
+                earned = partner_percentage_amount(booking, base, booking.agent_commission_percentage)
+                return earned, earned
+            except ValueError:
+                pass  # Missing historical FX. Retain the recorded amounts.
+    return money(row.commission_amount), money(row.amount_pending)
+
+
 def _serialize_ledger(row: AgentLedger) -> dict:
+    earned, pending = _earned_amounts(row)
     return {
         "id": row.id,
         "agent_id": row.agent_id,
@@ -29,6 +51,8 @@ def _serialize_ledger(row: AgentLedger) -> dict:
         "tour_name": row.booking.tour_name if row.booking else None,
         "gross_amount": str(row.gross_amount),
         "commission_amount": str(row.commission_amount),
+        "earned_amount": str(earned),
+        "earned_pending": str(pending),
         "commission_percentage": str(row.commission_percentage),
         "net_payable": str(row.net_payable),
         "amount_paid": str(row.amount_paid),
@@ -167,24 +191,30 @@ def get_agent_statement(db: Session, agent_id: int) -> dict:
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     rows = db.query(AgentLedger).options(joinedload(AgentLedger.agent), joinedload(AgentLedger.booking)).filter(AgentLedger.agent_id == agent_id).all()
-    total_gross = sum(money(r.gross_amount) for r in rows)
-    total_commission = sum(money(r.commission_amount) for r in rows)
-    total_net = sum(money(r.net_payable) for r in rows)
-    total_paid = sum(money(r.amount_paid) for r in rows)
-    total_pending = sum(
-        money(r.amount_pending)
-        for r in rows
-        if r.booking and r.booking.booking_status == "completed"
-    )
+    entries = [_serialize_ledger(r) for r in rows]
+    fields = ("total_gross", "total_commission", "total_net_payable", "total_paid", "total_pending")
+    by_currency = {}
+    for row, item in zip(rows, entries):
+        code = (row.currency or "USD").strip().upper()
+        totals = by_currency.setdefault(code, dict.fromkeys(fields, money(0)))
+        totals["total_gross"] += money(row.gross_amount)
+        totals["total_commission"] += money(item["earned_amount"])
+        totals["total_net_payable"] += money(item["earned_pending"]) + money(row.amount_paid)
+        totals["total_paid"] += money(row.amount_paid)
+        if row.booking and row.booking.agent_id == agent_id and row.booking.booking_status == "completed":
+            totals["total_pending"] += money(item["earned_pending"])
+    groups = [
+        {"currency": code, **{key: str(value) for key, value in totals.items()}}
+        for code, totals in sorted(by_currency.items())
+    ]
+    # Existing scalar totals are meaningful only for a single currency.
+    flat = groups[0] if len(groups) == 1 else dict.fromkeys(fields, None if groups else "0.00")
     return {
         "agent_id": agent_id,
         "agent_name": agent.agent_name,
-        "total_gross": str(total_gross),
-        "total_commission": str(total_commission),
-        "total_net_payable": str(total_net),
-        "total_paid": str(total_paid),
-        "total_pending": str(total_pending),
-        "entries": [_serialize_ledger(r) for r in rows],
+        **flat,
+        "totals_by_currency": groups,
+        "entries": entries,
     }
 
 
@@ -247,10 +277,12 @@ def _select_payout_ledgers(db: Session, agent_id: int, data: AgentPayoutCreate) 
     query = (
         db.query(AgentLedger)
         .join(Booking, AgentLedger.booking_id == Booking.id)
-        .filter(AgentLedger.agent_id == agent_id, Booking.booking_status == "completed")
+        .filter(AgentLedger.agent_id == agent_id, Booking.agent_id == agent_id, Booking.booking_status == "completed")
     )
     if data.ledger_ids:
         ledger_rows = query.filter(AgentLedger.id.in_(data.ledger_ids)).with_for_update().all()
+        if {row.id for row in ledger_rows} != set(data.ledger_ids):
+            raise HTTPException(409, "One or more ledger entries do not match this agent and a completed booking.")
     else:
         ledger_rows = query.filter(
             AgentLedger.status.in_(("pending", "partial")),

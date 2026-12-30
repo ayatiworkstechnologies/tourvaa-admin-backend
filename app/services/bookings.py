@@ -510,6 +510,11 @@ def eligible_partner_amount(booking: Booking, *, estimate=False) -> Decimal:
     return money(base / _partner_exchange_rate(booking)) if base else money(0)
 
 
+def checkout_commission(booking: Booking, rate, *, estimate=False) -> Decimal:
+    """Round once in the currency the customer paid, before settlement FX."""
+    return money(_storefront_partner_base(booking, estimate=estimate) * money(rate or 0) / 100)
+
+
 def partner_percentage_amount(booking: Booking, base: Decimal, rate, *, estimate=False) -> Decimal:
     """Round in checkout currency before converting for settlement."""
     if not base or not rate:
@@ -519,7 +524,7 @@ def partner_percentage_amount(booking: Booking, base: Decimal, rate, *, estimate
     if money(storefront / fx) != money(base):
         # Historical or reserved entries may differ from today's net receipts.
         return money(money(base) * money(rate) / 100)
-    return money(money(storefront * money(rate) / 100) / fx)
+    return money(checkout_commission(booking, rate, estimate=estimate) / fx)
 
 
 def affiliate_eligible_amount(booking: Booking):
@@ -560,9 +565,13 @@ def sync_partner_commissions(db: Session, booking: Booking) -> None:
         ledger = db.query(AgentLedger).filter_by(booking_id=booking.id).with_for_update().first()
         if (not ledger or (ledger.agent_id == booking.agent_id and ledger.status == "pending" and not ledger.amount_paid)):
             amount = partner_percentage_amount(booking, base, booking.agent_commission_percentage)
-            if booking.agent_commission_amount != amount or booking.agent_commission_base_amount != base:
+            stale_ledger = ledger and any(value != amount for value in (
+                ledger.commission_amount, ledger.net_payable, ledger.amount_pending,
+            ))
+            if stale_ledger or booking.agent_commission_amount != amount or booking.agent_commission_base_amount != base:
                 log_audit(db, actor=None, action="agent_commission_reconciled", entity_type="booking",
-                          entity_id=booking.id, old_values={"commission": booking.agent_commission_amount},
+                          entity_id=booking.id, old_values={"commission": booking.agent_commission_amount,
+                                                            "ledger": ledger.commission_amount if ledger else None},
                           new_values={"commission": amount, "base": base})
                 booking.agent_commission_base_amount = base
                 booking.agent_commission_amount = amount
@@ -1492,20 +1501,36 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
         ledger.currency if ledger and ledger.currency else supplier_booking_currency(booking)
     ).upper()
     rate = booking.agent_commission_percentage
-    reversed_entry = bool(ledger and ledger.status == "refunded")
-    estimate = bool(reserved and not booking.amount_paid and rate is not None
+    reversed_entry = bool(ledger and ledger.status == "refunded") or (
+        (not ledger or ledger.status == "pending") and (
+            booking.booking_status in {"cancelled", "expired", "declined", "refunded"}
+            or booking.payment_status == "refunded"
+        )
+    )
+    estimate = bool(reserved and not reversed_entry and not booking.amount_paid and rate is not None
                     and booking.payment_status not in {"refunded", "partially_refunded"}
                     and booking.booking_status not in {"cancelled", "expired", "declined"}
-                    and (ledger is None or ledger.status == "pending"))
+                    and (ledger is None or (ledger.status == "pending" and not ledger.amount_paid)))
     base = booking.agent_commission_base_amount
+    checkout_amount = None
     if reversed_entry:
         # Reversal retains the historical ledger amount for audit, but nothing is owed.
         base = commission_amount = money(0)
-    elif estimate:
-        base = eligible_partner_amount(booking, estimate=True)
-        commission_amount = partner_percentage_amount(booking, base, rate, estimate=True)
+    elif rate is not None and (not ledger or (ledger.status == "pending" and not ledger.amount_paid)):
+        # Like the report, project open percentage entries from receipts without
+        # rewriting historical ledgers. Fixed and reserved entries stay locked.
+        try:
+            base = eligible_partner_amount(booking, estimate=estimate)
+            commission_amount = partner_percentage_amount(booking, base, rate, estimate=estimate)
+            commission_currency = supplier_booking_currency(booking).upper()
+        except ValueError:
+            # No reliable FX pair on this historical booking.
+            base = booking.agent_commission_base_amount
+        else:
+            checkout_amount = checkout_commission(booking, rate, estimate=estimate)
     before_cap = commission_before_cap(booking, base, rate, commission_amount, estimate=estimate)
     commission_in_booking_currency = (
+        checkout_amount if checkout_amount is not None else
         commission_amount if commission_currency == (booking.currency or "USD").upper()
         else supplier_amount_in_booking_currency(booking, commission_amount)
     )
@@ -1532,7 +1557,10 @@ def _agent_payment_summary(db: Session, booking: Booking) -> dict | None:
         # against the customer total, so never use that value for display.
         "commission_percentage": money_str(booking.agent_commission_percentage if booking.agent_commission_percentage is not None else ledger.commission_percentage if ledger else None),
         "commission_amount": money_str(commission_amount),
-        "commission_payable": "0.00" if reversed_entry or estimate else money_str(ledger.net_payable if ledger else booking.agent_commission_amount),
+        "checkout_commission": money_str(checkout_amount) if checkout_amount is not None else None,
+        "commission_payable": "0.00" if reversed_entry or estimate else money_str(
+            commission_amount if checkout_amount is not None or not ledger else ledger.net_payable
+        ),
         "commission_status": ledger.status if ledger else "pending",
         "commission_payment_date": payout.paid_at.isoformat() if payout and payout.paid_at else None,
         "agent_price_after_commission": money_str(agent_price_after_commission),
@@ -2409,6 +2437,25 @@ def get_bookings(db: Session, page: int = 1, limit: int = 20, search: str = "", 
     return {"items": items, "total": total, "page": page, "limit": limit, "total_pages": max(1, ceil(total / limit)), "status_counts": status_counts, "awaiting_action_count": awaiting_action_count}
 
 
+def _admin_net_revenue(db: Session, booking: Booking, agent_summary):
+    """Match report earnings without rewriting the financial snapshot."""
+    net = booking.tourvaa_net_revenue
+    if net is None or booking.booking_status in {"cancelled", "expired", "declined", "refunded"}:
+        return net
+    if (agent_summary and agent_summary.get("checkout_commission") is not None
+            and booking.agent_commission_amount is not None):
+        net += booking.agent_commission_amount - money(agent_summary["commission_payable"])
+    if booking.affiliate_id and booking.affiliate_commission_amount is not None:
+        from app.models.affiliate_tracking import AffiliateConversion
+        from app.services.affiliate_tracking import held_conversion_ids, projected_referral
+        row = db.query(AffiliateConversion).filter_by(booking_id=booking.id, affiliate_id=booking.affiliate_id).first()
+        if row and row.commission_amount == booking.affiliate_commission_amount:
+            projection = projected_referral(booking, row, held_conversion_ids(db, [row]))
+            if projection is not None:
+                net += row.commission_amount - projection[1]
+    return net
+
+
 def get_booking_detail(db: Session, booking_id: int, actor: Optional[User] = None, request: Optional[Request] = None) -> dict:
     booking = get_booking_by_id(db, booking_id)
     _ensure_booking_access(booking, actor)
@@ -2422,6 +2469,11 @@ def get_booking_detail(db: Session, booking_id: int, actor: Optional[User] = Non
     )
     if role in ("admin", "agent"):
         data["agent_payment_summary"] = _agent_payment_summary(db, booking)
+    if role == "admin":
+        net = _admin_net_revenue(db, booking, data["agent_payment_summary"])
+        if net is not None:
+            data["recorded_tourvaa_net_revenue"] = data["tourvaa_net_revenue"]
+            data["tourvaa_net_revenue"] = money_str(net)
     if role == "agent":
         from app.models.payments import Payment
         from app.services.cancellations import customer_cancellation_eligibility
@@ -2685,6 +2737,9 @@ def create_booking(db: Session, data: BookingCreate, actor: Optional[User] = Non
     country = db.query(Country).filter(Country.id == (data.country_id or (tour.country_id if tour else None))).first() if (data.country_id or tour) else None
     city = db.query(City).filter(City.id == (data.city_id or (tour.city_id if tour else None))).first() if (data.city_id or tour) else None
     supplier = tour.supplier if tour and tour.supplier else None
+    if _user_role(actor) in {"customer", "agent"} and data.supplier_id is not None:
+        if not supplier or data.supplier_id != supplier.id:
+            raise HTTPException(422, "Supplier does not match the selected tour.")
     supplier_id = data.supplier_id or (supplier.id if supplier else None)
     agent_net_price = final if data.booking_source == "agent" else money(0)
     # Commission-only by default -- see allow_agent_markup toggle at calculate_booking_price above.
@@ -3029,7 +3084,7 @@ def _recalculate_booking_price(db: Session, booking: Booking, data: BookingUpdat
 
     if booking.agent_id:
         from app.models.agent_ledger import AgentLedger
-        entry = db.query(AgentLedger).filter(AgentLedger.booking_id == booking.id, AgentLedger.status == "pending").first()
+        entry = db.query(AgentLedger).filter(AgentLedger.booking_id == booking.id, AgentLedger.agent_id == booking.agent_id, AgentLedger.status == "pending").first()
         if entry:
             new_commission = money(booking.agent_commission_amount or 0)
             entry.gross_amount = customer_selling_price
@@ -3052,6 +3107,14 @@ def update_booking(db: Session, booking_id: int, data: BookingUpdate, actor: Opt
         if restricted:
             raise HTTPException(status_code=403, detail="Agents may only update booking notes")
 
+    # A generic edit must never transfer a locked rate, ledger or referral
+    # to a different owner. Supplier reassignment has a dedicated workflow.
+    for field in ("agent_id", "affiliate_id", "supplier_id"):
+        requested = getattr(data, field)
+        if requested is not None and requested != getattr(booking, field):
+            detail = ("Use Assign Supplier to change this booking's supplier." if field == "supplier_id"
+                      else "A booking edit cannot transfer commission to another partner.")
+            raise HTTPException(status_code=409, detail=detail)
     fields_set = set(data.model_fields_set)
     recalc_fields = {"no_of_adults", "no_of_children", "no_of_infants", "optional_activities", "accommodations", "extensions", "promo_code"}
     wants_recalc = bool(recalc_fields & fields_set)
@@ -3075,10 +3138,6 @@ def update_booking(db: Session, booking_id: int, data: BookingUpdate, actor: Opt
         value = getattr(data, field)
         if value is not None:
             setattr(booking, field, value.strip() if isinstance(value, str) else value)
-    for field in ["supplier_id", "agent_id", "affiliate_id"]:
-        value = getattr(data, field)
-        if value is not None:
-            setattr(booking, field, value)
 
     if wants_recalc:
         _recalculate_booking_price(db, booking, data)

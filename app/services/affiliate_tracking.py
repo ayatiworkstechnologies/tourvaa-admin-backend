@@ -404,7 +404,7 @@ def delete_link(db: Session, link_id: int, actor: User) -> dict:
 
 
 def track_click(db: Session, ref_code: str, ip_address: Optional[str] = None, user_agent: Optional[str] = None, referrer: Optional[str] = None) -> dict:
-    link = db.query(AffiliateLink).filter(AffiliateLink.ref_code == ref_code, AffiliateLink.is_active == True).first()
+    link = resolve_affiliate_link(db, ref_code)
     if not link:
         raise HTTPException(status_code=404, detail="Referral link not found")
     click = AffiliateClick(link_id=link.id, affiliate_id=link.affiliate_id, ip_address=ip_address, user_agent=user_agent, referrer=referrer)
@@ -427,11 +427,51 @@ def list_clicks(db: Session, affiliate_id: int, page: int = 1, limit: int = 20) 
     return {"items": items, "total": total, "page": page, "limit": limit, "total_pages": max(1, ceil(total / limit))}
 
 
+def held_conversion_ids(db: Session, conversions) -> set[int]:
+    ids = [item.id for item in conversions if item.status in ("pending", "confirmed")]
+    if not ids:
+        return set()
+    return {item[0] for item in db.query(AffiliatePayoutItem.conversion_id).join(AffiliatePayout).filter(
+        AffiliatePayoutItem.conversion_id.in_(ids),
+        AffiliatePayout.status.in_(("requested", "approved", "processing", "paid")),
+    )}
+
+
+def open_referral(booking, conversion, held_ids):
+    return bool(booking and conversion and conversion.affiliate_id == booking.affiliate_id
+                and conversion.status == "pending" and conversion.commission_percentage
+                and conversion.id not in held_ids)
+
+
+def projected_referral(booking, conversion, held_ids):
+    """Pending percentage commission in settlement currency, with no wallet writes."""
+    from app.services.bookings import eligible_partner_amount, partner_percentage_amount
+    if not open_referral(booking, conversion, held_ids):
+        return None
+    if conversion.currency != (booking.supplier_currency or booking.currency):
+        return None
+    try:
+        base = eligible_partner_amount(booking)
+        return base, partner_percentage_amount(booking, base, conversion.commission_percentage)
+    except ValueError:
+        return None
+
+
 def list_conversions(db: Session, affiliate_id: int, page: int = 1, limit: int = 20) -> dict:
     q = db.query(AffiliateConversion).filter(AffiliateConversion.affiliate_id == affiliate_id).order_by(AffiliateConversion.id.desc())
     total = q.count()
     from app.services.report_records import latest_records
-    items = [_s_conversion(r) for r in q.offset((page - 1) * limit).limit(limit).all()]
+    rows = q.offset((page - 1) * limit).limit(limit).all()
+    held = held_conversion_ids(db, rows)
+    items = []
+    for row in rows:
+        item = _s_conversion(row)
+        projection = projected_referral(row.booking, row, held)
+        if projection is not None:
+            base, earned = projection
+            item["earned_amount"] = str(earned)
+            item["receipt_base"] = str(base)
+        items.append(item)
     records = latest_records(db, "affiliate", [item["booking_id"] for item in items])
     for item in items:
         record = records.get(item["booking_id"])
@@ -440,10 +480,24 @@ def list_conversions(db: Session, affiliate_id: int, page: int = 1, limit: int =
     return {"items": items, "total": total, "page": page, "limit": limit, "total_pages": max(1, ceil(total / limit))}
 
 
-def resolve_affiliate_link(db: Session, ref_code: str) -> Optional[AffiliateLink]:
+def is_trackable(link: AffiliateLink) -> bool:
+    """Use the same ID and validity checks at redirect, click and checkout."""
+    if not link or not link.is_active or link.status != "active":
+        return False
+    if not link.affiliate or (link.affiliate.status or "").lower() != "active":
+        return False
+    now = utcnow()
+    return (not link.valid_from or as_aware_utc(link.valid_from) <= now) and (
+        not link.valid_until or as_aware_utc(link.valid_until) >= now
+    )
+
+
+def resolve_affiliate_link(db: Session, ref_code: str, *, booked=False) -> Optional[AffiliateLink]:
     if not ref_code:
         return None
-    return db.query(AffiliateLink).filter(AffiliateLink.ref_code == ref_code, AffiliateLink.is_active == True).first()
+    link = db.query(AffiliateLink).filter_by(ref_code=ref_code, is_active=True).first()
+    # A later payment on an attributed booking can arrive after the campaign ends.
+    return link if booked or is_trackable(link) else None
 
 
 def resolve_attribution_from_request(db: Session, request: Optional[Request]):
@@ -472,8 +526,7 @@ def resolve_attribution_from_request(db: Session, request: Optional[Request]):
     )
     if not attribution:
         return None
-    aff = db.query(Affiliate).filter(Affiliate.id == attribution.affiliate_id).first()
-    if not aff or (aff.status or "").lower() != "active":
+    if not is_trackable(attribution.link) or attribution.link.affiliate_id != attribution.affiliate_id:
         return None
     return attribution
 
@@ -487,15 +540,17 @@ def record_conversion(db: Session, *, ref_code: str, booking_id: int, booking_am
     branch - never creates two commissions for the same booking (spec's
     duplicate-commission-protection requirement).
     """
-    link = resolve_affiliate_link(db, ref_code)
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking or (booking.affiliate_ref_code and booking.affiliate_ref_code != ref_code):
+        return None
+    link = resolve_affiliate_link(db, ref_code, booked=bool(booking.affiliate_id and booking.affiliate_ref_code))
     if not link:
         return None
     aff = db.query(Affiliate).filter(Affiliate.id == link.affiliate_id).first()
     if not aff:
         return None
 
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking or (booking.affiliate_id is not None and booking.affiliate_id != aff.id):
+    if booking.affiliate_id is not None and booking.affiliate_id != aff.id:
         return None
     existing = db.query(AffiliateConversion).filter(AffiliateConversion.booking_id == booking_id).first()
     if existing:
@@ -652,7 +707,7 @@ def reverse_conversion(db: Session, booking_id: int, *, refund_amount: Optional[
 
 def get_commissions(db: Session, affiliate_id: int) -> dict:
     rows = db.query(AffiliateConversion).filter(AffiliateConversion.affiliate_id == affiliate_id).all()
-    completed_ids = {r.id for r in rows if is_booking_payout_eligible(r.booking)}
+    completed_ids = {r.id for r in rows if is_booking_payout_eligible(r.booking) and r.booking.affiliate_id == affiliate_id}
     by_currency = {}
     for row in rows:
         code = (row.currency or "USD").strip().upper()
@@ -706,6 +761,7 @@ def create_payout(db: Session, data: AffiliatePayoutCreate, actor: User) -> dict
         .filter(
             AffiliateConversion.id.in_(data.conversion_ids),
             AffiliateConversion.affiliate_id == data.affiliate_id,
+            Booking.affiliate_id == data.affiliate_id,
             Booking.booking_status == "completed",
         )
         .with_for_update()
@@ -724,11 +780,17 @@ def create_payout(db: Session, data: AffiliatePayoutCreate, actor: User) -> dict
     if unpayable_ids:
         raise HTTPException(status_code=409, detail=f"Conversions already paid or reversed: {unpayable_ids}")
 
-    total = money(sum(r.commission_amount for r in conversions))
+    if held_conversion_ids(db, conversions):
+        raise HTTPException(409, "One or more conversions are already allocated to a payout.")
+    currencies = {(row.currency or "USD").strip().upper() for row in conversions}
+    if len(currencies) != 1:
+        raise HTTPException(400, "Select affiliate commissions in a single currency.")
+    total = money(sum(r.final_commission if r.final_commission is not None else r.commission_amount
+                      for r in conversions))
     payout = AffiliatePayout(
         affiliate_id=data.affiliate_id,
         total_amount=total,
-        currency=conversions[0].currency,
+        currency=next(iter(currencies)),
         payment_method=data.payment_method,
         reference_number=data.reference_number,
         status="pending",

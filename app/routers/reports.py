@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.database import get_db
 from typing import Literal
 from app.models.affiliates import Affiliate
-from app.models.affiliate_tracking import AffiliateConversion, AffiliatePayout, AffiliatePayoutItem
+from app.models.affiliate_tracking import AffiliateConversion
 from app.services.report_records import eligible_report_agent, eligible_report_bookings, latest_records, record_status
 from app.models.agents import Agent
 from app.models.audit import AuditLog
@@ -392,20 +392,18 @@ def _report_amount(booking, value, source, target):
 
 
 def _receipt_commission(booking, rate, currency):
-    total = booking.final_amount if booking.final_amount is not None else booking.total_cost
-    receipts = max(Decimal(0), min(total or 0, booking.amount_paid or 0))
-    commission = Decimal(_money(receipts * rate / Decimal(100)))
+    from app.services.bookings import checkout_commission
+    commission = checkout_commission(booking, rate)
     return _report_amount(booking, commission, booking.currency, currency)
 
 
 def _report_values(db, audience, bookings, currency="USD"):
     """Round each converted line once so row totals, drilldowns and exports agree."""
     from app.models.supplier_ledger import SupplierLedger
-    from app.services.affiliate_tracking import is_booking_payout_eligible
+    from app.services.affiliate_tracking import held_conversion_ids, is_booking_payout_eligible, open_referral
     from app.services.bookings import _balance_due_date, commission_before_cap
     ids = [b.id for b in bookings]
     ledgers = {}
-    held_conversions = set()
     invoices = {}
     if ids and audience != "customer":
         model = {"supplier": SupplierLedger, "agent": AgentLedger, "affiliate": AffiliateConversion}[audience]
@@ -418,6 +416,12 @@ def _report_values(db, audience, bookings, currency="USD"):
         ledgers = {item.booking_id: item for item in ledger_query.order_by(model.id)}
     # Use the same pending referral amount for earnings and Tourvaa revenue
     # in every audience, without changing the historical booking or wallet.
+    agent_entries = ledgers if audience == "agent" else {}
+    agent_bookings = [b.id for b in bookings if b.agent_id]
+    if audience != "agent" and agent_bookings:
+        agent_entries = {item.booking_id: item for item in db.scalars(
+            select(AgentLedger).where(AgentLedger.booking_id.in_(agent_bookings)).order_by(AgentLedger.id)
+        )}
     conversions = {}
     referred = [b.id for b in bookings if b.affiliate_id]
     if audience == "affiliate":
@@ -427,13 +431,7 @@ def _report_values(db, audience, bookings, currency="USD"):
             select(AffiliateConversion).where(AffiliateConversion.booking_id.in_(referred))
             .order_by(AffiliateConversion.id)
         )}
-    if conversions:
-        held_conversions = set(db.scalars(
-            select(AffiliatePayoutItem.conversion_id).join(AffiliatePayout).where(
-                AffiliatePayoutItem.conversion_id.in_([item.id for item in conversions.values()]),
-                AffiliatePayout.status.in_(("requested", "approved", "processing", "paid")),
-            )
-        ))
+    held_conversions = held_conversion_ids(db, conversions.values())
     if ids and audience in ("agent", "affiliate", "customer"):
         invoices = {item.booking_id: item for item in db.query(Invoice).filter(Invoice.booking_id.in_(ids)).order_by(Invoice.id)}
     now = utcnow()
@@ -449,17 +447,28 @@ def _report_values(db, audience, bookings, currency="USD"):
             pending = value - paid
         else:
             pending = _report_amount(b, b.amount_pending, b.currency, currency)
-        revenue = _report_amount(b, b.tourvaa_net_revenue if b.tourvaa_net_revenue is not None else b.tourvaa_gross_revenue, settlement, currency)
+        source_revenue = b.tourvaa_net_revenue if b.tourvaa_net_revenue is not None else b.tourvaa_gross_revenue
+        projected_cost = Decimal(0)
+        agent_entry = agent_entries.get(b.id)
+        open_agent = b.agent_id and (agent_entry is None or (
+            agent_entry.agent_id == b.agent_id and agent_entry.status == "pending" and not agent_entry.amount_paid
+        ))
+        pending_agent = None
+        if open_agent and b.agent_commission_percentage is not None:
+            pending_agent = _receipt_commission(b, b.agent_commission_percentage, currency)
+            if b.tourvaa_net_revenue is not None and b.agent_commission_amount is not None:
+                source_revenue += b.agent_commission_amount
+                projected_cost += pending_agent
         referral = conversions.get(b.id)
         pending_referral = None
-        if (referral and referral.affiliate_id == b.affiliate_id and referral.status == "pending"
-                and referral.commission_percentage and referral.id not in held_conversions):
+        if open_referral(b, referral, held_conversions):
             pending_referral = _receipt_commission(b, referral.commission_percentage, currency)
             if (b.tourvaa_net_revenue is not None and b.affiliate_commission_amount is not None
                     and b.affiliate_commission_amount == referral.commission_amount
                     and referral.currency == settlement):
-                before_referral = b.tourvaa_net_revenue + b.affiliate_commission_amount
-                revenue = _report_amount(b, before_referral, settlement, currency) - pending_referral
+                source_revenue += b.affiliate_commission_amount
+                projected_cost += pending_referral
+        revenue = _report_amount(b, source_revenue, settlement, currency) - projected_cost
         completed = b.booking_status == "completed"
         capped = False
         earnings = commission_paid = outstanding = commission_due = overdue = Decimal(0)
@@ -485,16 +494,13 @@ def _report_values(db, audience, bookings, currency="USD"):
             # Pending legacy ledgers can contain a full reservation estimate.
             # Apply the locked ID rate to receipts in checkout currency exactly
             # once. Never recalculate issued payouts or fixed agreements.
-            open_agent = audience == "agent" and (
-                entry is None or (entry.agent_id == b.agent_id and entry.status == "pending" and not entry.amount_paid)
-            )
             if audience == "affiliate" and pending_referral is not None:
                 earnings = outstanding = pending_referral
                 commission_due = earnings if is_booking_payout_eligible(b, now=now) else Decimal(0)
-            elif open_agent and b.agent_commission_percentage is not None:
-                earnings = outstanding = _receipt_commission(b, b.agent_commission_percentage, currency)
+            elif audience == "agent" and pending_agent is not None:
+                earnings = outstanding = pending_agent
                 commission_due = earnings if completed else Decimal(0)
-            elif open_agent and not b.amount_paid:
+            elif audience == "agent" and open_agent and not b.amount_paid:
                 # A fixed reservation quote is not yet earned either.
                 earnings = Decimal(0)
             elif entry and getattr(entry, f"{audience}_id") == getattr(b, f"{audience}_id") and entry.status not in ("refunded", "reversed", "void"):

@@ -247,7 +247,7 @@ def get_supplier_statement(db: Session, supplier_id: int) -> dict:
         totals["total_commission"] = money(totals["total_commission"] + money(r.commission_amount))
         totals["total_net_payable"] = money(totals["total_net_payable"] + money(r.net_payable))
         totals["total_paid"] = money(totals["total_paid"] + money(r.amount_paid))
-        if r.booking and r.booking.booking_status == "completed":
+        if r.booking and r.booking.supplier_id == supplier_id and r.booking.booking_status == "completed":
             totals["total_pending"] = money(totals["total_pending"] + money(r.amount_pending))
     return {
         "supplier_id": supplier_id,
@@ -325,6 +325,7 @@ def _select_payout_ledgers(db: Session, supplier_id: int, data: SupplierPayoutCr
         .join(Booking, SupplierLedger.booking_id == Booking.id)
         .filter(
             SupplierLedger.supplier_id == supplier_id,
+            Booking.supplier_id == supplier_id,
             Booking.booking_status == "completed",
             Booking.completed_at.isnot(None),
             Booking.completed_at <= eligibility_cutoff,

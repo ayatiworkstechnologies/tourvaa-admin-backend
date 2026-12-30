@@ -125,6 +125,7 @@ def _payable_conversions(db: Session, affiliate_id: int, *, currency: Optional[s
         .join(Booking, AffiliateConversion.booking_id == Booking.id)
         .filter(
             AffiliateConversion.affiliate_id == affiliate_id,
+            Booking.affiliate_id == affiliate_id,
             AffiliateConversion.status.in_(payable_statuses),
             Booking.booking_status == "completed",
         )
@@ -172,7 +173,7 @@ def get_wallet_summary(db: Session, affiliate_id: int) -> dict:
     def amt(c):
         return c.final_commission if c.final_commission is not None else c.commission_amount
 
-    completed_conversions = {c.id for c in conversions if is_booking_payout_eligible(c.booking)}
+    completed_conversions = {c.id for c in conversions if is_booking_payout_eligible(c.booking) and c.booking.affiliate_id == affiliate_id}
     by_currency = {}
     for row in conversions:
         code = (row.currency or "USD").strip().upper()
@@ -255,6 +256,7 @@ def request_payout(db: Session, affiliate: Affiliate, data: AffiliatePayoutReque
         .join(Booking, AffiliateConversion.booking_id == Booking.id)
         .filter(
             AffiliateConversion.affiliate_id == affiliate.id,
+            Booking.affiliate_id == affiliate.id,
             AffiliateConversion.status.in_(("pending", "confirmed")),
             Booking.booking_status == "completed",
         )
