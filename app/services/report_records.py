@@ -84,6 +84,23 @@ def record_status(db, booking_id, data, actor, request):
         raise HTTPException(409, "Booking or recipient changed or is no longer eligible. Refresh the report.")
     old = latest_records(db, data.audience, [booking_id]).get(booking_id)
     values = {"party_id": data.party_id, "status": data.status, "reference": data.reference.strip()}
+    if data.audience != "supplier" and (data.status == "partially_paid" or data.deposit is not None or data.deposit_currency):
+        raise HTTPException(422, "Deposits and partial payment status are for supplier reports only.")
+    if data.audience == "supplier":
+        from decimal import Decimal
+        from app.models.supplier_ledger import SupplierLedger
+        ledger = db.query(SupplierLedger).filter_by(booking_id=booking.id, supplier_id=data.party_id).order_by(SupplierLedger.id.desc()).first()
+        settled = ledger and ledger.status != "refunded"
+        currency = ledger.currency if settled else booking.supplier_currency or booking.currency
+        earnings = ledger.net_payable if settled else booking.supplier_net_payable
+        prior = old if old and old["party_id"] == data.party_id else {}
+        deposit = data.deposit if data.deposit is not None else Decimal(prior.get("deposit", "0"))
+        if data.deposit is not None and data.deposit_currency != currency:
+            raise HTTPException(409, "Enter the deposit in the supplier settlement currency. Refresh the report.")
+        if deposit > (earnings or 0):
+            raise HTTPException(422, "Deposit cannot exceed supplier net earnings.")
+        if deposit:
+            values.update(deposit=f"{deposit:.2f}", deposit_currency=currency)
     if not values["reference"]:
         raise HTTPException(422, "Enter a reconciliation reference.")
     if old != values:

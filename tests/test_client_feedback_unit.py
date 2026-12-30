@@ -197,7 +197,7 @@ def test_supplier_report_uses_saved_pair_and_excludes_cancelled(db):
         assert detail["bookings"][0]["booking_id"] == row.id
 
 
-def test_supplier_report_distinguishes_all_earnings_from_completed_payable(db):
+def test_supplier_report_payable_deducts_audited_deposits_for_all_eligible_bookings(db):
     db.get(Supplier, 1).commission_percentage = 20
     done = booking(db, "completed", "100", "200", "NZD")
     future = booking(db, "confirmed", "50", "100", "NZD")
@@ -206,10 +206,37 @@ def test_supplier_report_distinguishes_all_earnings_from_completed_payable(db):
     row = report["identity"]
     assert (row["bookings"], row["completed_bookings"]) == (2, 1)
     assert (row["amount"], row["completed_value"]) == ("300.00", "200.00")
-    assert (row["partner_earnings"], row["supplier_payable"]) == ("240.00", "160.00")
+    assert (row["partner_earnings"], row["supplier_payable"]) == ("240.00", "240.00")
     assert {item["booking_id"]: item["supplier_payable"] for item in report["bookings"]} == {
-        done.id: "160.00", future.id: "0.00",
+        done.id: "160.00", future.id: "80.00",
     }
+    assert (row["cancelled_bookings"], row["cancelled_value"]) == (1, "400.00")
+    note = reports.ReportStatus(audience="supplier", party_id=1, status="partially_paid",
+                                deposit="20.25", deposit_currency="NZD", reference="DEP-1")
+    for change in ({"deposit": Decimal("81")}, {"deposit_currency": "USD"}, {"party_id": 5}):
+        with pytest.raises(HTTPException):
+            reports.update_report_status(future.id, note.model_copy(update=change), None, db, ADMIN)
+    reports.update_report_status(future.id, note, None, db, ADMIN)
+    result = reports.audience_report_detail("supplier", 1, PERIOD, db, ADMIN, "NZD")["data"]
+    assert result["identity"]["supplier_deposit"] == "20.25"
+    assert result["identity"]["supplier_payable"] == "219.75"
+    line = next(item for item in result["bookings"] if item["booking_id"] == future.id)
+    assert line["supplier_payable"] == "59.75"
+    assert line["recorded_payment"]["status"] == "partially_paid"
+    assert not db.query(Payment).count()
+    assert future.supplier_net_payable == Decimal("80")
+    reports.update_report_status(future.id, note.model_copy(update={"deposit": Decimal(0)}), None, db, ADMIN)
+    assert reports.audience_report("supplier", 1, PERIOD, db, ADMIN, "NZD")["data"][0]["supplier_payable"] == "240.00"
+
+
+def test_reschedule_notifies_assigned_supplier(db):
+    supplier = db.get(Supplier, 1)
+    supplier.user_id = 41
+    row = booking(db, "confirmed")
+    with patch.object(bookings, "_email_admins_booking_event"), patch.object(bookings, "_email_agent_booking_status"), patch.object(bookings, "_send_booking_email"):
+        bookings.update_booking_travel_date(db, row.id, SimpleNamespace(tour_date="2027-06-15", reason="Test"), ADMIN)
+    notice = db.query(Notification).filter_by(user_id=41, notification_type="booking_rescheduled").one()
+    assert notice.entity_id == row.id and "2027-06-15" in notice.message
 
 
 @pytest.mark.parametrize("method", ["pay_later", "credit", "bank_transfer"])
@@ -286,7 +313,7 @@ def test_supplier_report_status_reaches_lists_and_detail_without_settlement(db):
     supplier = SimpleNamespace(id=41, role=SimpleNamespace(slug="supplier"))
     db.get(Supplier, 1).user_id = supplier.id
     row = booking(db, "completed")
-    for status in ("overdue", "paid", "pending"):
+    for status in ("overdue", "partially_paid", "paid", "pending"):
         data = reports.ReportStatus(audience="supplier", party_id=1, status=status, reference="REF-17")
         reports.update_report_status(row.id, data, None, db, ADMIN)
         for actor in (supplier, ADMIN):
@@ -295,6 +322,10 @@ def test_supplier_report_status_reaches_lists_and_detail_without_settlement(db):
         detail = bookings.get_booking_detail(db, row.id, supplier)
         assert detail["report_records"] == {"supplier": {"status": status}}
         assert detail["supplier_payment_summary"]["payment_status"] == "pending"
+        listed = bookings.get_bookings(db, actor=supplier)["items"][0]
+        assert listed["supplier_payment_summary"]["net_payable"] == detail["supplier_payment_summary"]["net_payable"]
+        assert listed["pricing_snapshot"] == {key: detail["pricing_snapshot"][key]
+                                               for key in ("supplier_currency", "display_currency", "exchange_rate")}
         report = reports.audience_report_detail("supplier", 1, PERIOD, db, ADMIN)["data"]
         assert report["bookings"][0]["recorded_payment"]["status"] == status
         assert report["bookings"][0]["recorded_payment"]["reference"] == "REF-17"
@@ -673,8 +704,9 @@ def test_selected_currency_export(db, file_type):
         sheet = load_workbook(BytesIO(data)).active
         assert sheet["J10"].value == "Booking Value (NZD)"
         assert Decimal(sheet["J11"].value) == 200
-        assert sheet["D6"].value == "Supplier net payable"
-        assert sheet["E6"].value == f'NZD {sheet["N11"].value}'
+        assert sheet["D6"].value == "Deposit"
+        assert sheet["D7"].value == "Supplier net payable"
+        assert sheet["E7"].value == f'NZD {sheet["O11"].value}'
     else:
         assert data.startswith(b"%PDF-")
 

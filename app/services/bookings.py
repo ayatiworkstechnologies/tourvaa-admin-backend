@@ -1383,6 +1383,13 @@ def serialize_booking_for_actor(db: Session, booking: Booking, actor: Optional[U
         # The supplier booking list must use its own settlement lifecycle
         # (pending/paid/etc.), never the customer's checkout payment status.
         data["supplier_payment_summary"] = _supplier_payment_summary(db, booking)
+        if not detail:
+            # Only the conversion pair is needed to match the settlement shown on detail.
+            data["pricing_snapshot"] = {
+                "supplier_currency": booking.supplier_currency,
+                "display_currency": booking.currency or booking.display_currency,
+                "exchange_rate": str(booking.exchange_rate) if booking.exchange_rate is not None else None,
+            }
         return data
     return _hide_supplier_reassignment_from_external_partner(data, booking, role)
 
@@ -4117,6 +4124,11 @@ def update_booking_travel_date(db: Session, booking_id: int, data: BookingTravel
     from app.services.notifications import enqueue_notification
     if _belongs_to_customer_portal(booking) and booking.customer and booking.customer.user_id:
         enqueue_notification(db, user_id=booking.customer.user_id, notification_type="booking_rescheduled", title="Travel date updated", message=f"Your booking {booking.booking_code} travel date has been updated to {booking.tour_date}.", entity_type="booking", entity_id=booking.id)
+    if booking.supplier and booking.supplier.user_id and old_values["tour_date"] != booking.tour_date:
+        enqueue_notification(db, user_id=booking.supplier.user_id, notification_type="booking_rescheduled",
+                             title="Travel date updated",
+                             message=f"Booking {booking.booking_code} travel date has been updated to {booking.tour_date}.",
+                             entity_type="booking", entity_id=booking.id)
     if booking.agent and booking.agent.user_id:
         enqueue_notification(db, user_id=booking.agent.user_id, notification_type="booking_rescheduled", title="Travel date updated", message=f"Booking {booking.booking_code} travel date has been updated to {booking.tour_date}.", entity_type="booking", entity_id=booking.id)
     db.commit(); db.refresh(booking)
