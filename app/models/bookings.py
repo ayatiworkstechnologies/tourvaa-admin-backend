@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -20,17 +20,17 @@ class Booking(Base):
     booking_code = Column(String(30), unique=True, nullable=True, index=True)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True, index=True)
-    tour_calendar_id = Column(Integer, ForeignKey("tour_calendar.id"), nullable=True, index=True)
+    tour_calendar_id = Column(Integer, ForeignKey("tour_calendar.id"), nullable=True)
     supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=True, index=True)
-    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=True, index=True)
+    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=True)
     affiliate_ref_code = Column(String(60), nullable=True, index=True)
     affiliate_attribution_id = Column(Integer, ForeignKey("affiliate_attributions.id"), nullable=True, index=True)
-    created_by = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    booked_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    booked_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     booking_source = Column(String(30), default="admin", nullable=False, index=True)
-    country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
-    city_id = Column(Integer, ForeignKey("cities.id"), nullable=True, index=True)
+    country_id = Column(Integer, ForeignKey("countries.id"), nullable=True)
+    city_id = Column(Integer, ForeignKey("cities.id"), nullable=True)
 
     tour_name = Column(String(255), default="", nullable=False)
     tour_date = Column(String(30), default="", nullable=False)
@@ -244,7 +244,7 @@ class BookingTraveller(Base):
 
     landline = Column(String(20), nullable=True)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     traveller_type = Column(String(20), nullable=False)
     first_name = Column(String(100), default="", nullable=False)
@@ -271,7 +271,7 @@ class BookingTraveller(Base):
 class BookingOptionalActivity(Base):
     __tablename__ = "booking_optional_activities"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     tour_optional_activity_id = Column(Integer, ForeignKey("tour_optional_activities.id"), nullable=True)
     activity_name_snapshot = Column(String(255), nullable=False)
@@ -286,7 +286,7 @@ class BookingOptionalActivity(Base):
 class BookingAccommodation(Base):
     __tablename__ = "booking_accommodations"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     tour_accommodation_extra_id = Column(Integer, ForeignKey("tour_accommodation_extras.id"), nullable=True)
     accommodation_name_snapshot = Column(String(255), nullable=False)
@@ -302,7 +302,7 @@ class BookingAccommodation(Base):
 class BookingExtension(Base):
     __tablename__ = "booking_extensions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     tour_extension_id = Column(Integer, ForeignKey("tour_extensions.id"), nullable=True)
     extension_tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True)
@@ -318,11 +318,11 @@ class BookingExtension(Base):
 class BookingStatusHistory(Base):
     __tablename__ = "booking_status_history"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     old_status = Column(String(30), nullable=True)
     new_status = Column(String(30), nullable=False)
-    changed_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    changed_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     change_source = Column(String(30), default="admin", nullable=False)
     reason = Column(Text, nullable=True)
     metadata_json = Column(JSON, nullable=True)
@@ -334,9 +334,9 @@ class BookingStatusHistory(Base):
 class BookingCommunication(Base):
     __tablename__ = "booking_communications"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
-    sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     sender_type = Column(String(30), default="admin", nullable=False)
     message_type = Column(String(30), default="admin_message", nullable=False)
     subject = Column(String(255), default="", nullable=False)
@@ -351,9 +351,9 @@ class BookingCommunication(Base):
 class MessageReply(Base):
     __tablename__ = "message_replies"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     communication_id = Column(Integer, ForeignKey("booking_communications.id"), nullable=False, index=True)
-    sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     sender_type = Column(String(30), default="admin", nullable=False)
     message = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -363,8 +363,11 @@ class MessageReply(Base):
 
 class EmailLog(Base):
     __tablename__ = "email_logs"
+    __table_args__ = (
+        Index("ix_email_logs_entity", "entity_type", "entity_id"),
+    )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     recipient_email = Column(String(180), nullable=False)
     subject = Column(String(255), nullable=False)
     template_key = Column(String(100), nullable=True)

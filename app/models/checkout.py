@@ -12,13 +12,13 @@ class CheckoutSession(Base):
     """
     __tablename__ = "checkout_sessions"
 
-    id = Column(Integer, primary_key=True, index=True)
-    session_key = Column(String(64), unique=True, nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    session_key = Column(String(64), unique=True, nullable=False)
     # Null until the user is identified
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True)
 
-    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True, index=True)
+    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True)
     tour_calendar_id = Column(Integer, ForeignKey("tour_calendar.id"), nullable=True)
 
     # Current step: tour_selection, travellers, extras, payment

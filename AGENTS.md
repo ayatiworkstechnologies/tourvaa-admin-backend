@@ -1,19 +1,30 @@
 # Tourvaa backend
 
+## Task scope
+
+- Fix only the requested bugs or listed corrections. Treat screenshots and documents as evidence within that scope. For a review or question, report findings without editing unless asked.
+- Trace the cause and make the smallest complete fix. Touch another module or repository only when the fix requires it. Preserve unrelated behavior and edits. Skip incidental cleanup, refactors, upgrades and formatting.
+- Reuse known context. Search by exact error, route or symbol and read only relevant sections. Limit logs to the failure and nearby lines. Avoid repeated reads and runs unless something changed.
+- Stop when the requested behavior is verified. Briefly report the fix, targeted checks and any remaining blocker. Flag unrelated serious risks separately without expanding the task.
+
 ## Local verification
 
 Work from this directory. The Next.js client lives in the sibling `tourvaa-admin-frontend` repository. Preserve unrelated edits in both repositories.
 
-Use the project virtual environment and `requirements-dev.txt`. In a dedicated PowerShell session, run the isolated unit suite with a fresh temporary directory.
+Use the project virtual environment and `requirements-dev.txt`. Select tests for the changed behavior and its callers. In a dedicated PowerShell session, target one unit file or append `::test_name` for a single case. This example covers booking financials.
 
 ```powershell
 $env:DATABASE_URL = 'sqlite:///:memory:'
-$files = Get-ChildItem tests -Filter 'test_*_unit.py' | Select-Object -ExpandProperty FullName
-.\venv\Scripts\python.exe -m pytest -q $files --basetemp="$env:TEMP\tourvaa-$([guid]::NewGuid())"
-.\venv\Scripts\python.exe -m pip check
+.\venv\Scripts\python.exe -m pytest -q tests/test_booking_financials_unit.py --tb=short -o "cache_dir=$env:TEMP\tourvaa-cache-$([guid]::NewGuid())" --basetemp="$env:TEMP\tourvaa-$([guid]::NewGuid())"
 ```
 
 Other test modules can call a running API. Use a dedicated test service and synthetic accounts for integration tests. Keep any write tests isolated from real payments, email and production data.
+
+## Focused testing and CI/CD
+
+- Run only checks for the changed behavior and affected callers. For documentation, check the diff and changed commands or paths. Leave full suites, builds and scans to CI unless requested or required to reproduce a failure.
+- For schema changes test the migration, upgrade to head and run `alembic check` on disposable MySQL.
+- For CI/CD issues inspect the affected commit and first failing step in `.github/workflows/ci-cd.yml`. Reproduce that step first. Preserve all gates and distinguish local results from GitHub and deployment status.
 
 ## Security and finance
 

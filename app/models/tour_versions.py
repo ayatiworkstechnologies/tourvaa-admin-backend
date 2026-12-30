@@ -8,7 +8,7 @@ from app.database import Base
 class TourVersion(Base):
     __tablename__ = "tour_versions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     version_number = Column(Integer, nullable=False, default=1)
     # Snapshot of all tour fields at submission time

@@ -8,7 +8,7 @@ from app.database import Base
 class TourOverview(Base):
     __tablename__ = "tour_overviews"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, unique=True, index=True)
     duration_text = Column(String(100), default="", nullable=False)
     start_location = Column(String(150), default="", nullable=False)
@@ -36,7 +36,7 @@ class TourOverview(Base):
 class TourItinerary(Base):
     __tablename__ = "tour_itineraries"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     day_number = Column(Integer, nullable=False)
     day_title = Column(String(255), default="", nullable=False)
@@ -75,7 +75,7 @@ class TourItinerary(Base):
 class TourInclusion(Base):
     __tablename__ = "tour_inclusions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     icon = Column(String(255), default="", nullable=False)
     title = Column(String(255), nullable=False)
@@ -91,7 +91,7 @@ class TourInclusion(Base):
 class TourExclusion(Base):
     __tablename__ = "tour_exclusions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     icon = Column(String(255), default="", nullable=False)
     title = Column(String(255), nullable=False)
@@ -107,7 +107,7 @@ class TourExclusion(Base):
 class TourHighlight(Base):
     __tablename__ = "tour_highlights"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     image = Column(String(255), default="", nullable=False)
     title = Column(String(255), nullable=False)
@@ -123,7 +123,7 @@ class TourHighlight(Base):
 class TourSimilar(Base):
     __tablename__ = "tour_similar_tours"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     similar_tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     display_order = Column(Integer, default=0, nullable=False)
@@ -139,7 +139,7 @@ class TourSimilar(Base):
 class TourExtension(Base):
     __tablename__ = "tour_extensions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     extension_tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     extension_title = Column(String(255), default="", nullable=False)
@@ -174,7 +174,7 @@ class TourExtension(Base):
 class TourGalleryImage(Base):
     __tablename__ = "tour_gallery_images"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     image_path = Column(String(255), nullable=False)
     image_title = Column(String(255), default="", nullable=False)
@@ -192,7 +192,7 @@ class TourGalleryImage(Base):
 class TourPricing(Base):
     __tablename__ = "tour_pricing"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     passenger_from = Column(Integer, nullable=False)
     passenger_to = Column(Integer, nullable=False)
@@ -237,8 +237,11 @@ class TourDatePrice(Base):
     booking snapshots price_source=DATE_OVERRIDE plus the resolved unit
     prices so settlement never re-reads this row."""
     __tablename__ = "tour_date_prices"
+    __table_args__ = (
+        UniqueConstraint("tour_id", "price_date", name="uq_tour_date_prices_tour_date"),
+    )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     price_date = Column(Date, nullable=False, index=True)
     adult_price = Column(Numeric(12, 2), nullable=False)
@@ -253,7 +256,7 @@ class TourDatePrice(Base):
 class TourOptionalActivity(Base):
     __tablename__ = "tour_optional_activities"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     activity_name = Column(String(255), nullable=False)
     description = Column(Text, default="", nullable=True)
@@ -277,7 +280,7 @@ class TourOptionalActivity(Base):
 class TourAccommodationExtra(Base):
     __tablename__ = "tour_accommodation_extras"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     accommodation_name = Column(String(255), nullable=False)
     description = Column(Text, default="", nullable=True)
@@ -299,8 +302,11 @@ class TourAccommodationExtra(Base):
 
 class TourCalendar(Base):
     __tablename__ = "tour_calendar"
+    __table_args__ = (
+        UniqueConstraint("tour_id", "tour_date_day", name="uq_tour_calendar_departure_day"),
+    )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     tour_date = Column(DateTime(timezone=True), nullable=False, index=True)
     # The UI selects one departure per calendar day. Keep that date separate
@@ -326,7 +332,7 @@ class TourAvailabilityConfig(Base):
 
     __tablename__ = "tour_availability_configs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, unique=True, index=True)
     availability_start_date = Column(DateTime(timezone=True), nullable=True)
     availability_end_date = Column(DateTime(timezone=True), nullable=True)
@@ -360,7 +366,7 @@ class TourAvailabilityConfig(Base):
 class TourUnavailableDate(Base):
     __tablename__ = "tour_unavailable_dates"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     unavailable_date = Column(DateTime(timezone=True), nullable=False, index=True)
     reason = Column(Text, default="", nullable=True)
@@ -373,7 +379,7 @@ class TourUnavailableDate(Base):
 class TourDiscount(Base):
     __tablename__ = "tour_discounts"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True, index=True)
     category_id = Column(Integer, ForeignKey("tour_categories.id"), nullable=True, index=True)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
@@ -387,6 +393,7 @@ class TourDiscount(Base):
     discount_scope = Column(String(20), default="tour", nullable=False)
     start_date = Column(DateTime(timezone=True), nullable=True)
     end_date = Column(DateTime(timezone=True), nullable=True)
+    departure_start_date = Column(Date, nullable=True)
     usage_limit = Column(Integer, nullable=True)
     used_count = Column(Integer, default=0, nullable=False)
     minimum_booking_amount = Column(Numeric(12, 2), default=0, nullable=False)
@@ -434,6 +441,7 @@ class TourDiscountHistory(Base):
     discount_value = Column(Numeric(12, 2), nullable=False)
     start_date = Column(DateTime(timezone=True), nullable=True)
     end_date = Column(DateTime(timezone=True), nullable=True)
+    departure_start_date = Column(Date, nullable=True)
     reason = Column(String(500), nullable=True)
     changed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -455,7 +463,7 @@ class TourDiscountRedemption(Base):
         UniqueConstraint("discount_id", "customer_id", name="uq_tour_discount_redemption_customer"),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     discount_id = Column(Integer, ForeignKey("tour_discounts.id"), nullable=False, index=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     # Only customer-specific manual code redemptions populate this field.
@@ -481,7 +489,7 @@ class TourGroupDiscountTier(Base):
 
     __tablename__ = "tour_group_discount_tiers"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     min_pax = Column(Integer, nullable=False)
     max_pax = Column(Integer, nullable=False)

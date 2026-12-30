@@ -7,7 +7,7 @@ from app.database import Base
 class Notification(Base):
     __tablename__ = "notifications"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     notification_type = Column(String(60), nullable=False, index=True)
     title = Column(String(180), nullable=False)
@@ -30,7 +30,7 @@ class Notification(Base):
 class NotificationLog(Base):
     __tablename__ = "notification_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     notification_id = Column(Integer, ForeignKey("notifications.id"), nullable=True, index=True)
     channel = Column(String(30), nullable=False)
     status = Column(String(30), nullable=False)
@@ -43,7 +43,7 @@ class NotificationDelivery(Base):
     __tablename__ = "notification_deliveries"
     __table_args__ = (UniqueConstraint("idempotency_key", name="uq_notification_delivery_idempotency"),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     event_type = Column(String(100), nullable=False, index=True)
     entity_type = Column(String(60), nullable=False, index=True)
     entity_id = Column(Integer, nullable=False, index=True)
@@ -91,7 +91,7 @@ class PushSubscription(Base):
 class PushDeliveryLog(Base):
     __tablename__ = "push_delivery_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     notification_id = Column(Integer, ForeignKey("notifications.id", ondelete="SET NULL"), nullable=True, index=True)
     subscription_id = Column(Integer, ForeignKey("push_subscriptions.id", ondelete="SET NULL"), nullable=True, index=True)
     event_key = Column(String(100), nullable=True, index=True)

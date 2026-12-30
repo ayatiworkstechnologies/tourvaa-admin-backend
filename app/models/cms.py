@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, Numeric, String, Table, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, Numeric, String, Table, Text, UniqueConstraint, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -33,7 +33,7 @@ class Country(Base):
 class Currency(Base):
     __tablename__ = "currencies"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     name = Column(String(120), nullable=False)
     code = Column(String(10), nullable=False, unique=True)
     symbol = Column(String(10), nullable=False)
@@ -50,7 +50,7 @@ class State(Base):
         UniqueConstraint("country_id", "state_name", name="uq_states_country_name"),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=False, index=True)
     state_name = Column(String(150), nullable=False)
     state_code = Column(String(10), default="", nullable=False)
@@ -85,10 +85,13 @@ class City(Base):
 
 class TourCategory(Base):
     __tablename__ = "tour_categories"
+    __table_args__ = (
+        Index("ix_tour_categories_slug", "slug"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     category_name = Column(String(120), nullable=False)
-    slug = Column(String(150), nullable=False, unique=True, index=True)
+    slug = Column(String(150), nullable=False, unique=True)
     description = Column(Text, default="", nullable=False)
     image = Column(String(255), default="", nullable=False)
     status = Column(String(20), default="active", nullable=False)
@@ -100,11 +103,14 @@ class TourCategory(Base):
 
 class TourSubcategory(Base):
     __tablename__ = "tour_subcategories"
+    __table_args__ = (
+        Index("ix_tour_subcategories_slug", "slug"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     category_id = Column(Integer, ForeignKey("tour_categories.id"), nullable=False, index=True)
     subcategory_name = Column(String(120), nullable=False)
-    slug = Column(String(150), nullable=False, unique=True, index=True)
+    slug = Column(String(150), nullable=False, unique=True)
     description = Column(Text, default="", nullable=False)
     image = Column(String(255), default="", nullable=False)
     status = Column(String(20), default="active", nullable=False)
@@ -127,17 +133,21 @@ class TourSubcategoryMap(Base):
 
 class Tour(Base):
     __tablename__ = "tours"
+    __table_args__ = (
+        Index("ix_tours_slug", "slug"),
+        Index("ix_tours_tour_code", "tour_code"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    tour_code = Column(String(30), unique=True, nullable=True, index=True)
+    tour_code = Column(String(30), unique=True, nullable=True)
     supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=True, index=True)
     title = Column(String(180), nullable=False)
-    slug = Column(String(200), nullable=False, unique=True, index=True)
+    slug = Column(String(200), nullable=False, unique=True)
     subtitle = Column(String(255), default="", nullable=False)
     price_start_per_person = Column(Numeric(12, 2, asdecimal=False), default=0, nullable=False)
     currency = Column(String(10), default="USD", nullable=False)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
-    state_id = Column(Integer, ForeignKey("states.id"), nullable=True, index=True)
+    state_id = Column(Integer, ForeignKey("states.id"), nullable=True)
     city_id = Column(Integer, ForeignKey("cities.id"), nullable=True, index=True)
     category_id = Column(Integer, ForeignKey("tour_categories.id"), nullable=True, index=True)
     start_location = Column(String(150), default="", nullable=False)

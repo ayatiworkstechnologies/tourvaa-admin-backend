@@ -16,7 +16,7 @@ class Device:
 
     def __init__(self, email: str, password: str):
         self.http = requests.Session()
-        r = self.http.post(f"{BASE_URL}/auth/login", json={"email": email, "password": password, "client_type": "web-cookie"}, timeout=15)
+        r = login_with_retry(email, password, session=self.http)
         assert r.status_code == 200, r.text
 
     def _headers(self):
@@ -82,7 +82,10 @@ def test_customer_password_change_signs_out_every_device():
     user = create_active_account("customer", "CUSTOMER", "Pw Reset Tester", email, unique_phone(), OLD)
     try:
         device_a = Device(email, OLD)
+        assert device_a.get("/auth/me").status_code == 200
+        # Customer logins supersede the previous device.
         device_b = Device(email, OLD)
+        assert device_a.get("/auth/me").status_code == 401
         assert device_b.get("/auth/me").status_code == 200
 
         # Device B has browser push on; an old "forgot password" link is pending.
@@ -90,9 +93,9 @@ def test_customer_password_change_signs_out_every_device():
         assert r.status_code == 200, r.text
         _set_reset_token(user.id)
         before = _db_state(user.id)
-        assert before["active_sessions"] >= 2 and before["push_subscriptions"] == 1
+        assert before["active_sessions"] == 1 and before["push_subscriptions"] == 1
 
-        r = device_a.post("/customer/change-password", {"current_password": OLD, "new_password": NEW})
+        r = device_b.post("/customer/change-password", {"current_password": OLD, "new_password": NEW})
         assert r.status_code == 200, r.text
 
         # Every device is out - including a refresh attempt.

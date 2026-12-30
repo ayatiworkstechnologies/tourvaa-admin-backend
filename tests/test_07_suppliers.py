@@ -48,28 +48,16 @@ def test_create_supplier(headers, first_country_id):
 
 
 @skip_if_readonly()
-def test_approve_supplier(headers):
-    resp = requests.get(f"{BASE_URL}/suppliers/", headers=headers, timeout=10)
-    body = resp.json()
-    items = body if isinstance(body, list) else body.get("data", body.get("items", []))
-    pending = [s for s in items if s.get("approval_status") in ("pending", None)]
-    if not pending:
-        pytest.skip("No pending supplier to approve")
-    sid = pending[0]["id"]
+def test_approve_supplier(headers, pending_supplier):
+    sid, _, _ = pending_supplier
     resp2 = requests.patch(f"{BASE_URL}/suppliers/{sid}/approve", headers=headers,
                            json={"admin_comments": "Test approve"}, timeout=10)
     assert resp2.status_code in (200, 201, 204)
 
 
 @skip_if_readonly()
-def test_reject_supplier(headers):
-    resp = requests.get(f"{BASE_URL}/suppliers/", headers=headers, timeout=10)
-    body = resp.json()
-    items = body if isinstance(body, list) else body.get("data", body.get("items", []))
-    pending = [s for s in items if s.get("approval_status") in ("pending", None)]
-    if not pending:
-        pytest.skip("No pending supplier to reject")
-    sid = pending[0]["id"]
+def test_reject_supplier(headers, pending_supplier):
+    sid, _, _ = pending_supplier
     resp2 = requests.patch(f"{BASE_URL}/suppliers/{sid}/reject", headers=headers,
                            json={"rejection_reason": "Test rejection"}, timeout=10)
     assert resp2.status_code in (200, 201, 204)

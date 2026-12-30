@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -7,10 +7,13 @@ from app.database import Base
 
 class Agent(Base):
     __tablename__ = "agents"
+    __table_args__ = (
+        Index("ix_agents_agent_code", "agent_code"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    agent_code = Column(String(30), unique=True, nullable=True, index=True)
+    agent_code = Column(String(30), unique=True, nullable=True)
     agent_name = Column(String(150), nullable=False)
     agent_type = Column(String(75), default="", nullable=False)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
@@ -75,12 +78,15 @@ class AgentContact(Base):
 
 class AgentBusinessInfo(Base):
     __tablename__ = "agent_business_info"
+    __table_args__ = (
+        Index("ix_agent_business_info_agent_id", "agent_id"),
+    )
 
     landline = Column(String(20), nullable=True)
     landline_display = Column(String(60), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
-    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False, unique=True, index=True)
+    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False, unique=True)
     years_in_business = Column(Integer, default=0, nullable=False)
     certificate_of_incorporation = Column(String(255), default="", nullable=False)
     monthly_customers_count = Column(Integer, default=0, nullable=False)
@@ -101,9 +107,12 @@ class AgentBusinessInfo(Base):
 
 class AgentInvoicing(Base):
     __tablename__ = "agent_invoicing"
+    __table_args__ = (
+        Index("ix_agent_invoicing_agent_id", "agent_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False, unique=True, index=True)
+    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False, unique=True)
     contact_name = Column(String(150), default="", nullable=False)
     email = Column(String(150), default="", nullable=False)
     phone = Column(String(30), default="", nullable=False)

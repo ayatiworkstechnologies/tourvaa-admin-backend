@@ -8,11 +8,11 @@ from app.database import Base
 class Invoice(Base):
     __tablename__ = "invoices"
 
-    id = Column(Integer, primary_key=True, index=True)
-    invoice_number = Column(String(40), nullable=True, unique=True, index=True)
+    id = Column(Integer, primary_key=True)
+    invoice_number = Column(String(40), nullable=True, unique=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
-    payment_id = Column(Integer, ForeignKey("payments.id"), nullable=True, index=True)
-    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
+    payment_id = Column(Integer, ForeignKey("payments.id"), nullable=True)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True)
     invoice_type = Column(String(30), default="tax_invoice", nullable=False)
     recipient_type = Column(String(20), default="customer", nullable=False)
     # Legal recipient, price/payment, and policy details are frozen when a
@@ -43,7 +43,7 @@ class Invoice(Base):
 class InvoiceItem(Base):
     __tablename__ = "invoice_items"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False, index=True)
     item_type = Column(String(40), default="booking", nullable=False)
     description = Column(String(255), nullable=False)

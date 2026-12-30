@@ -9,9 +9,9 @@ class AffiliateLink(Base):
     """Unique referral links generated per affiliate."""
     __tablename__ = "affiliate_links"
 
-    id = Column(Integer, primary_key=True, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, index=True)
-    ref_code = Column(String(60), unique=True, nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False)
+    ref_code = Column(String(60), unique=True, nullable=False)
     destination_url = Column(String(500), nullable=True)
     label = Column(String(120), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -63,9 +63,9 @@ class AffiliateLink(Base):
 class AffiliateClick(Base):
     __tablename__ = "affiliate_clicks"
 
-    id = Column(Integer, primary_key=True, index=True)
-    link_id = Column(Integer, ForeignKey("affiliate_links.id"), nullable=False, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("affiliate_links.id"), nullable=False)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False)
     ip_address = Column(String(50), nullable=True)
     user_agent = Column(String(500), nullable=True)
     referrer = Column(String(500), nullable=True)
@@ -154,11 +154,11 @@ class AffiliateCommissionRule(Base):
 class AffiliateConversion(Base):
     __tablename__ = "affiliate_conversions"
 
-    id = Column(Integer, primary_key=True, index=True)
-    link_id = Column(Integer, ForeignKey("affiliate_links.id"), nullable=False, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, unique=True, index=True)
-    commission_rule_id = Column(Integer, ForeignKey("affiliate_commission_rules.id"), nullable=True, index=True)
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("affiliate_links.id"), nullable=False)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, unique=True)
+    commission_rule_id = Column(Integer, ForeignKey("affiliate_commission_rules.id"), nullable=True)
 
     booking_amount = Column(Numeric(12, 2), default=0, nullable=False)
     eligible_amount = Column(Numeric(12, 2), default=0, nullable=False)
@@ -214,9 +214,9 @@ class AffiliatePayoutMethod(Base):
 class AffiliatePayout(Base):
     __tablename__ = "affiliate_payouts"
 
-    id = Column(Integer, primary_key=True, index=True)
-    payout_code = Column(String(30), unique=True, nullable=True, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    payout_code = Column(String(30), unique=True, nullable=True)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False)
     payout_method_id = Column(Integer, ForeignKey("affiliate_payout_methods.id"), nullable=True)
 
     total_amount = Column(Numeric(12, 2), default=0, nullable=False)

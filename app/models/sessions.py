@@ -8,9 +8,9 @@ from app.database import Base
 class UserSession(Base):
     __tablename__ = "user_sessions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    session_id = Column(String(120), nullable=False, unique=True, index=True)
+    session_id = Column(String(120), nullable=False, unique=True)
     # jti of the most recently issued refresh token for this session. Set on
     # login and rotated on every /auth/refresh-token call; a refresh token
     # presented with a different jti than this has already been rotated
@@ -29,7 +29,7 @@ class UserSession(Base):
 class LoginHistory(Base):
     __tablename__ = "login_history"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     email = Column(String(150), nullable=False, index=True)
     status = Column(String(30), nullable=False, index=True)

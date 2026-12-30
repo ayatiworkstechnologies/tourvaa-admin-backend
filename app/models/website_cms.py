@@ -8,7 +8,7 @@ from app.database import Base
 class HomepageBanner(Base):
     __tablename__ = "cms_homepage_banners"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String(200), nullable=False)
     subtitle = Column(String(400), nullable=True)
     # Nullable: a banner needs at least one of image/video (enforced in
@@ -28,9 +28,9 @@ class HomepageBanner(Base):
 class PopularDestination(Base):
     __tablename__ = "cms_popular_destinations"
 
-    id = Column(Integer, primary_key=True, index=True)
-    country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
-    city_id = Column(Integer, ForeignKey("cities.id"), nullable=True, index=True)
+    id = Column(Integer, primary_key=True)
+    country_id = Column(Integer, ForeignKey("countries.id"), nullable=True)
+    city_id = Column(Integer, ForeignKey("cities.id"), nullable=True)
     title = Column(String(200), nullable=False)
     image = Column(String(255), nullable=True)
     description = Column(Text, nullable=True)
@@ -48,8 +48,8 @@ class PopularDestination(Base):
 class PopularTour(Base):
     __tablename__ = "cms_popular_tours"
 
-    id = Column(Integer, primary_key=True, index=True)
-    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False)
     sort_order = Column(Integer, default=0, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -62,7 +62,7 @@ class HandpickedTour(Base):
     sections silently mirroring each other."""
     __tablename__ = "cms_handpicked_tours"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     sort_order = Column(Integer, default=0, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -77,7 +77,7 @@ class FavouriteCountryEntry(Base):
     country."""
     __tablename__ = "cms_favourite_countries"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
     title = Column(String(200), nullable=False)
     snippet = Column(Text, nullable=True)
@@ -98,7 +98,7 @@ class HomepageContentBlock(Base):
     app/services/website_cms.py for the recognised keys."""
     __tablename__ = "cms_homepage_content_blocks"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     key = Column(String(60), unique=True, nullable=False, index=True)
     data = Column(JSON, nullable=False, default=dict)
     # Incremented for every write so editors can reject an outdated save
@@ -110,8 +110,8 @@ class HomepageContentBlock(Base):
 class TourOnDeal(Base):
     __tablename__ = "cms_tours_on_deals"
 
-    id = Column(Integer, primary_key=True, index=True)
-    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False)
     deal_label = Column(String(100), nullable=True)
     discount_percentage = Column(Integer, default=0, nullable=False)
     valid_until = Column(DateTime(timezone=True), nullable=True)
@@ -124,9 +124,9 @@ class TourOnDeal(Base):
 class Blog(Base):
     __tablename__ = "cms_blogs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String(200), nullable=False)
-    slug = Column(String(220), unique=True, nullable=False, index=True)
+    slug = Column(String(220), unique=True, nullable=False)
     excerpt = Column(Text, nullable=True)
     content = Column(Text, nullable=True)
     featured_image = Column(String(255), nullable=True)
@@ -155,7 +155,7 @@ class Blog(Base):
 class CustomerReview(Base):
     __tablename__ = "cms_customer_reviews"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     reviewer_name = Column(String(120), nullable=False)
     reviewer_image = Column(String(255), nullable=True)
     # CMS testimonials support half-star scores (for example, 3.5).
@@ -172,7 +172,7 @@ class CustomerReview(Base):
 class HelpCentreArticle(Base):
     __tablename__ = "cms_help_centre"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     category = Column(String(100), nullable=False)
     question = Column(Text, nullable=False)
     answer = Column(Text, nullable=False)
@@ -189,9 +189,9 @@ class CmsPage(Base):
     can automatically appear as a footer link (see get_public_footer)."""
     __tablename__ = "cms_pages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String(200), nullable=False)
-    slug = Column(String(220), unique=True, nullable=False, index=True)
+    slug = Column(String(220), unique=True, nullable=False)
     content = Column(Text, nullable=True)
     # Ordered list of typed content blocks (hero/text/image_text/cards/cta)
     # built via the admin Pages section builder - when set, the public page
@@ -215,9 +215,9 @@ class CmsPolicy(Base):
     """Stores Terms & Conditions, Cookie Policy, Cancellation Policy, etc."""
     __tablename__ = "cms_policies"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     # slug: terms-conditions, cookie-policy, cancellation-policy, privacy-policy
-    slug = Column(String(80), unique=True, nullable=False, index=True)
+    slug = Column(String(80), unique=True, nullable=False)
     title = Column(String(200), nullable=False)
     content = Column(Text, nullable=False)
     last_updated = Column(DateTime(timezone=True), nullable=True)
@@ -228,7 +228,7 @@ class CmsPolicy(Base):
 class PromotionalPopup(Base):
     __tablename__ = "cms_promotional_popups"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String(200), nullable=False)
     content = Column(Text, nullable=True)
     image = Column(String(255), nullable=True)
@@ -247,7 +247,7 @@ class PromotionalPopup(Base):
 class ExternalLink(Base):
     __tablename__ = "cms_external_links"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     label = Column(String(120), nullable=False)
     url = Column(String(500), nullable=False)
     open_in_new_tab = Column(Boolean, default=True, nullable=False)
@@ -262,7 +262,7 @@ class ExternalLink(Base):
 class FooterSection(Base):
     __tablename__ = "cms_footer_sections"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String(120), nullable=False)
     sort_order = Column(Integer, default=0, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -275,7 +275,7 @@ class FooterSection(Base):
 class FooterLink(Base):
     __tablename__ = "cms_footer_links"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     section_id = Column(Integer, ForeignKey("cms_footer_sections.id"), nullable=False, index=True)
     label = Column(String(120), nullable=False)
     url = Column(String(500), nullable=False)
@@ -296,7 +296,7 @@ class CountryPage(Base):
     when no row exists for a country (or it's inactive)."""
     __tablename__ = "cms_country_pages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     country_id = Column(Integer, ForeignKey("countries.id"), unique=True, nullable=False, index=True)
     hero_title = Column(String(200), nullable=True)
     hero_description = Column(Text, nullable=True)
@@ -314,7 +314,7 @@ class CountryPage(Base):
 class SitemapEntry(Base):
     __tablename__ = "cms_sitemap_entries"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     url = Column(String(500), nullable=False)
     change_frequency = Column(String(20), default="weekly", nullable=False)
     priority = Column(String(5), default="0.5", nullable=False)

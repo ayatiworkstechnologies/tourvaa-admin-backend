@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, Numeric, String, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -7,12 +7,15 @@ from app.database import Base
 
 class Affiliate(Base):
     __tablename__ = "affiliates"
+    __table_args__ = (
+        Index("ix_affiliates_affiliate_code", "affiliate_code"),
+    )
 
     landline = Column(String(20), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    affiliate_code = Column(String(30), unique=True, nullable=True, index=True)
+    affiliate_code = Column(String(30), unique=True, nullable=True)
     business_type = Column(String(75), default="", nullable=False)
     name = Column(String(150), nullable=False)
     email = Column(String(150), nullable=False, index=True)
@@ -48,9 +51,12 @@ class Affiliate(Base):
 
 class AffiliateMarketingInfo(Base):
     __tablename__ = "affiliate_marketing_info"
+    __table_args__ = (
+        Index("ix_affiliate_marketing_info_affiliate_id", "affiliate_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, unique=True, index=True)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, unique=True)
     promotion_methods = Column(Text, default="", nullable=False)
     estimated_monthly_bookings = Column(Integer, default=0, nullable=False)
     existing_audience_size = Column(Integer, default=0, nullable=False)
@@ -64,9 +70,12 @@ class AffiliateMarketingInfo(Base):
 
 class AffiliateInvoicing(Base):
     __tablename__ = "affiliate_invoicing"
+    __table_args__ = (
+        Index("ix_affiliate_invoicing_affiliate_id", "affiliate_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, unique=True, index=True)
+    affiliate_id = Column(Integer, ForeignKey("affiliates.id"), nullable=False, unique=True)
     contact_name = Column(String(150), default="", nullable=False)
     email = Column(String(150), default="", nullable=False)
     phone = Column(String(30), default="", nullable=False)

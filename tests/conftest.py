@@ -85,7 +85,7 @@ def auth_headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def login_with_retry(email: str, password: str, attempts: int = 12, backoff: float = 6.0):
+def login_with_retry(email: str, password: str, attempts: int = 12, backoff: float = 6.0, *, session=None):
     """POST /auth/login, retrying past transient 429s.
 
     /auth/login is IP-rate-limited (10 calls/60s). Full-suite runs make far more
@@ -100,9 +100,13 @@ def login_with_retry(email: str, password: str, attempts: int = 12, backoff: flo
     agent_ctx fixture) hit the exact same shared-IP rate-limit bucket during a
     full-suite run and need the same headroom, not just the admin login path.
     """
+    client = session if session is not None else requests
+    payload = {"email": email, "password": password}
+    if session is not None:
+        payload["client_type"] = "web-cookie"
     last = None
     for _ in range(attempts):
-        resp = requests.post(f"{BASE_URL}/auth/login", json={"email": email, "password": password}, timeout=10)
+        resp = client.post(f"{BASE_URL}/auth/login", json=payload, timeout=10)
         if resp.status_code != 429:
             return resp
         last = resp
@@ -242,6 +246,24 @@ def create_active_account(role_slug: str, user_type: str, name: str, email: str,
         db.close()
 
 
+@pytest.fixture
+def pending_supplier():
+    """Give each write test its own verified account awaiting approval."""
+    if not WRITE_TESTS:
+        pytest.skip("Supplier account setup requires TOURVAA_WRITE_TESTS=1")
+    email = unique_email("supplier")
+    password = "SupplierTest@123"
+    user = create_active_account("supplier", "SUPPLIER", unique("Supplier"), email, unique_phone(), password)
+
+    from app.database import SessionLocal
+    from app.models.suppliers import Supplier
+
+    with SessionLocal() as db:
+        supplier_id = db.query(Supplier.id).filter(Supplier.user_id == user.id).scalar()
+    assert supplier_id
+    return supplier_id, email, password
+
+
 @pytest.fixture(scope="session")
 def token():
     return get_admin_token()
@@ -266,12 +288,11 @@ def first_tour_id(headers):
 @pytest.fixture(scope="session")
 def first_country_id(headers):
     resp = requests.get(f"{BASE_URL}/countries", headers=headers, timeout=10)
-    if resp.status_code == 200:
-        items = resp.json()
-        items = items if isinstance(items, list) else items.get("data", [])
-        if items:
-            return items[0]["id"]
-    return 1
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    items = body if isinstance(body, list) else body.get("items", body.get("data", []))
+    assert items, "Expected seeded countries"
+    return items[0]["id"]
 
 
 @pytest.fixture(scope="session")
@@ -287,9 +308,8 @@ def first_booking_id(headers):
 @pytest.fixture(scope="session")
 def first_category_id(headers):
     resp = requests.get(f"{BASE_URL}/tour-categories", headers=headers, timeout=10)
-    if resp.status_code == 200:
-        items = resp.json()
-        items = items if isinstance(items, list) else items.get("data", [])
-        if items:
-            return items[0]["id"]
-    return 1
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    items = body if isinstance(body, list) else body.get("items", body.get("data", []))
+    assert items, "Expected seeded tour-categories"
+    return items[0]["id"]

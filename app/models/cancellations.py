@@ -10,8 +10,8 @@ class RefundRule(Base):
     # e.g. >30 days before = 100% refund, 7-30 days = 50%, <7 days = 0%
     __tablename__ = "refund_rules"
 
-    id = Column(Integer, primary_key=True, index=True)
-    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True, index=True)
+    id = Column(Integer, primary_key=True)
+    tour_id = Column(Integer, ForeignKey("tours.id"), nullable=True)
     # Days before tour start date
     days_before_tour_min = Column(Integer, nullable=False)
     days_before_tour_max = Column(Integer, nullable=True)
@@ -27,9 +27,9 @@ class RefundRule(Base):
 class CancellationRequest(Base):
     __tablename__ = "cancellation_requests"
 
-    id = Column(Integer, primary_key=True, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
-    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False)
     reason = Column(Text, nullable=False)
 
     status = Column(String(30), default="pending", nullable=False, index=True)

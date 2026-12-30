@@ -8,7 +8,7 @@ from app.database import Base
 class BookingModificationRequest(Base):
     __tablename__ = "booking_modification_requests"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     status = Column(String(20), default="pending", nullable=False, index=True)
     requester_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)

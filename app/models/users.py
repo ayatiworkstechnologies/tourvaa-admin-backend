@@ -1,4 +1,4 @@
-﻿from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text
+﻿from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.database import Base
@@ -7,10 +7,13 @@ from app.models.customers import Customer
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("ix_users_email", "email"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(150), nullable=False)
-    email = Column(String(150), unique=True, index=True, nullable=False)
+    email = Column(String(150), unique=True, nullable=False)
     phone = Column(String(30), default="", nullable=False)
     profile_image = Column(String(255), default="", nullable=False)
     address = Column(String(255), default="", nullable=False)
@@ -79,7 +82,7 @@ class User(Base):
 class UserStatusHistory(Base):
     __tablename__ = "user_status_history"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     from_status = Column(String(40), nullable=True)
     to_status = Column(String(40), nullable=False, index=True)

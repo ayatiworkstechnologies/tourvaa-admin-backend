@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, Index
 from sqlalchemy.sql import func
 
 from app.database import Base
@@ -6,9 +6,12 @@ from app.database import Base
 
 class EmailTemplate(Base):
     __tablename__ = "email_templates"
+    __table_args__ = (
+        Index("ix_email_templates_key", "key"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    key = Column(String(100), unique=True, nullable=False, index=True)
+    key = Column(String(100), unique=True, nullable=False)
     name = Column(String(150), nullable=False)
     subject = Column(String(200), nullable=False)
     body = Column(Text, nullable=False)

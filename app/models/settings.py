@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, Index
 from sqlalchemy.sql import func
 
 from app.database import Base
@@ -6,9 +6,12 @@ from app.database import Base
 
 class AppSetting(Base):
     __tablename__ = "app_settings"
+    __table_args__ = (
+        Index("ix_app_settings_key", "key"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    key = Column(String(100), unique=True, nullable=False, index=True)
+    key = Column(String(100), unique=True, nullable=False)
     value = Column(Text, nullable=True)
     label = Column(String(150), nullable=False)
     group = Column(String(80), default="general", nullable=False)
@@ -18,9 +21,12 @@ class AppSetting(Base):
 
 class PaymentSetting(Base):
     __tablename__ = "payment_settings"
+    __table_args__ = (
+        Index("ix_payment_settings_provider_name", "provider_name"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    provider_name = Column(String(100), unique=True, nullable=False, index=True)
+    provider_name = Column(String(100), unique=True, nullable=False)
     is_enabled = Column(Boolean, default=False, nullable=False)
     public_key = Column(Text, nullable=True)
     secret_key = Column(Text, nullable=True)
@@ -42,9 +48,12 @@ class PaymentSetting(Base):
 
 class ApiSetting(Base):
     __tablename__ = "api_settings"
+    __table_args__ = (
+        Index("ix_api_settings_api_name", "api_name"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    api_name = Column(String(100), unique=True, nullable=False, index=True)
+    api_name = Column(String(100), unique=True, nullable=False)
     api_key = Column(Text, nullable=True)
     api_secret = Column(Text, nullable=True)
     api_url = Column(Text, nullable=True)

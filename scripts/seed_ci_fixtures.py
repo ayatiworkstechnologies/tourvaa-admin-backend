@@ -59,6 +59,7 @@ def main() -> None:
             india = Country(
                 id=101,
                 country_name="India",
+                slug="india",
                 country_code="IN",
                 phone_code="+91",
                 currency_code="INR",

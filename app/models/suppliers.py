@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -7,10 +7,13 @@ from app.database import Base
 
 class Supplier(Base):
     __tablename__ = "suppliers"
+    __table_args__ = (
+        Index("ix_suppliers_supplier_code", "supplier_code"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    supplier_code = Column(String(30), unique=True, nullable=True, index=True)
+    supplier_code = Column(String(30), unique=True, nullable=True)
     supplier_name = Column(String(150), nullable=False)
     supplier_type = Column(String(75), default="", nullable=False)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)
@@ -103,11 +106,14 @@ class SupplierContact(Base):
 
 class SupplierBusinessInfo(Base):
     __tablename__ = "supplier_business_info"
+    __table_args__ = (
+        Index("ix_supplier_business_info_supplier_id", "supplier_id"),
+    )
 
     landline = Column(String(20), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
-    supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, unique=True, index=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, unique=True)
     years_in_business = Column(Integer, default=0, nullable=False)
     certificate_of_incorporation = Column(String(255), default="", nullable=False)
     monthly_customers_count = Column(Integer, default=0, nullable=False)
@@ -151,9 +157,12 @@ class SupplierVehicle(Base):
 
 class SupplierInvoicing(Base):
     __tablename__ = "supplier_invoicing"
+    __table_args__ = (
+        Index("ix_supplier_invoicing_supplier_id", "supplier_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, unique=True, index=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, unique=True)
     contact_name = Column(String(150), default="", nullable=False)
     email = Column(String(150), default="", nullable=False)
     phone = Column(String(30), default="", nullable=False)

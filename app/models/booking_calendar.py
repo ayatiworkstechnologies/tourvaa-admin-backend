@@ -9,8 +9,8 @@ class BookingCalendarEvent(Base):
     """Tracks calendar events created for confirmed bookings."""
     __tablename__ = "booking_calendar_events"
 
-    id = Column(Integer, primary_key=True, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, unique=True, index=True)
+    id = Column(Integer, primary_key=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, unique=True)
 
     # Calendar provider: internal, google, icalendar
     provider = Column(String(30), default="internal", nullable=False)

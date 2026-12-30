@@ -1,4 +1,4 @@
-﻿from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text
+﻿from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy import UniqueConstraint
 from sqlalchemy.sql import func
@@ -8,6 +8,9 @@ from app.database import Base
 
 class Customer(Base):
     __tablename__ = "customers"
+    __table_args__ = (
+        Index("ix_customers_email", "email"),
+    )
 
     landline = Column(String(20), nullable=True)
 
@@ -20,7 +23,7 @@ class Customer(Base):
     first_name = Column(String(75), default="", nullable=False)
     last_name = Column(String(75), default="", nullable=False)
     full_name = Column(String(150), nullable=False)
-    email = Column(String(150), unique=True, nullable=False, index=True)
+    email = Column(String(150), unique=True, nullable=False)
     phone_country_code = Column(String(10), default="", nullable=False)
     phone = Column(String(30), default="", nullable=False)
     country_id = Column(Integer, ForeignKey("countries.id"), nullable=True, index=True)

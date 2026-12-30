@@ -28,6 +28,7 @@ env:
   FRONTEND_URL: http://127.0.0.1:3000
   ALLOWED_ORIGINS: http://127.0.0.1:3000
   REQUIRE_EMAIL_VERIFICATION: "false"
+  PUBLIC_MEDIA_STORAGE: local
 
 jobs:
   quality:
@@ -64,12 +65,20 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m compileall -q app scripts
+      - name: Generate separate CI signing keys for admin and portal sessions
+        run: |
+          echo "ADMIN_JWT_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "NORMAL_JWT_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
       - run: python -m alembic upgrade head
       - run: python -m alembic current --check-heads
       - name: Verify models have migrations
         run: python -m alembic check
       - name: Seed deterministic CI fixtures
         run: python -m scripts.seed_ci_fixtures
+
+      # Fetch the model before the first FAQ write starts its HTTP timeout.
+      - name: Prepare chatbot embeddings
+        run: python -c "from app.services.embeddings import embed_texts; embed_texts(['CI warmup'])"
 
       - name: Start API and wait for health
         run: |

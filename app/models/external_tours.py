@@ -18,7 +18,7 @@ class ExternalProvider(Base):
     master on/off switch is api_settings.is_enabled + VIATOR_ENABLED."""
     __tablename__ = "external_providers"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     code = Column(String(40), unique=True, nullable=False, index=True)  # VIATOR
     name = Column(String(100), nullable=False)
     public_category = Column(String(120), default="Day Tours & Experiences", nullable=False)
@@ -47,7 +47,7 @@ class ExternalDestinationMapping(Base):
         UniqueConstraint("provider", "slug", name="uq_ext_dest_provider_slug"),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     provider = Column(String(40), nullable=False, index=True)
     provider_destination_id = Column(String(40), nullable=False)
     provider_destination_name = Column(String(255), nullable=False)
@@ -81,7 +81,7 @@ class ExternalAffiliateClick(Base):
     commission is ever derived from these rows."""
     __tablename__ = "external_affiliate_clicks"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     provider = Column(String(40), nullable=False, index=True)
     product_code = Column(String(80), nullable=False, index=True)
     product_title = Column(String(255), nullable=True)

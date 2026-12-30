@@ -11,7 +11,7 @@ class TourReview(Base):
     __tablename__ = "tour_reviews"
 
     id = Column(Integer, primary_key=True, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False, index=True)
     tour_id = Column(Integer, ForeignKey("tours.id"), nullable=False, index=True)
     rating = Column(Integer, nullable=False)

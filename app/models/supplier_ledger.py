@@ -9,7 +9,7 @@ class SupplierLedger(Base):
     """One row per booking - tracks what is owed to the supplier."""
     __tablename__ = "supplier_ledgers"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, index=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
 
@@ -40,8 +40,8 @@ class SupplierPayout(Base):
     """A batch payout from Tourvaa admin to a supplier."""
     __tablename__ = "supplier_payouts"
 
-    id = Column(Integer, primary_key=True, index=True)
-    payout_code = Column(String(30), unique=True, nullable=True, index=True)
+    id = Column(Integer, primary_key=True)
+    payout_code = Column(String(30), unique=True, nullable=True)
     supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=False, index=True)
 
     total_amount = Column(Numeric(12, 2), default=0, nullable=False)
@@ -71,7 +71,7 @@ class SupplierPayoutItem(Base):
     """Links a payout to specific ledger entries."""
     __tablename__ = "supplier_payout_items"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     payout_id = Column(Integer, ForeignKey("supplier_payouts.id"), nullable=False, index=True)
     ledger_id = Column(Integer, ForeignKey("supplier_ledgers.id"), nullable=False, index=True)
     amount = Column(Numeric(12, 2), default=0, nullable=False)

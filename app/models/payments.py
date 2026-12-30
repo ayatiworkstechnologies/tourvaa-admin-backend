@@ -12,7 +12,7 @@ class Payment(Base):
     payment_code = Column(String(30), unique=True, nullable=True, index=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
-    created_by = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     payment_method = Column(String(30), default="card", nullable=False)
     payment_type = Column(String(30), default="full", nullable=False)
@@ -50,9 +50,9 @@ class Payment(Base):
 class PaymentTransaction(Base):
     __tablename__ = "payment_transactions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False)
     transaction_type = Column(String(30), nullable=False)
     amount = Column(Numeric(12, 2), default=0, nullable=False)
     status = Column(String(30), default="success", nullable=False)
@@ -67,9 +67,9 @@ class PaymentTransaction(Base):
 class PaymentHold(Base):
     __tablename__ = "payment_holds"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False, index=True)
-    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False, index=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), nullable=False)
     hold_amount = Column(Numeric(12, 2), default=0, nullable=False)
     captured_amount = Column(Numeric(12, 2), default=0, nullable=False)
     released_amount = Column(Numeric(12, 2), default=0, nullable=False)
