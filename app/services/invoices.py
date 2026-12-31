@@ -222,6 +222,22 @@ def _recipient_snapshot(db: Session, booking: Booking) -> dict:
     }
 
 
+def _agent_invoice_summary(db: Session, booking: Booking) -> dict:
+    from app.services.bookings import _agent_payment_summary
+
+    summary = _agent_payment_summary(db, booking)
+    if not summary:
+        return {}
+    # Use the portal's booking-currency settlement, never the supplier ledger currency.
+    net = money(summary["agent_price_after_commission"])
+    return {
+        "agent_commission": money_str(money(summary["total_booking_amount"]) - net),
+        "agent_rate": summary["commission_percentage"] if booking.agent_commission_percentage is not None else None,
+        "commission_estimate": summary["commission_estimate"],
+        "total_payable": money_str(net),
+    }
+
+
 def _document_snapshot(db: Session, booking: Booking, payment: Payment | None, balance_due: Decimal) -> dict:
     """Create the immutable data used by every issued invoice/receipt PDF."""
     booking_total = money(booking.final_amount or booking.total_cost or 0)
@@ -230,12 +246,13 @@ def _document_snapshot(db: Session, booking: Booking, payment: Payment | None, b
     return {
         "recipient": _recipient_snapshot(db, booking),
         "booking": {
+            **(_agent_invoice_summary(db, booking) if booking.booking_source == "agent" and payment is None else {}),
             "code": booking.booking_code or str(booking.id),
             "tour_name": booking.tour_name or "Tour",
             "traveller_names": _traveller_names(booking),
             "travel_date": str(booking.tour_start_date or booking.tour_date or ""),
-            "adult_count": int(booking.adults_count or booking.no_of_adults or 0),
-            "child_count": int(booking.children_count or booking.no_of_children or 0),
+            "adult_count": int(booking.adults_count if booking.adults_count is not None else booking.no_of_adults or 0),
+            "child_count": int(booking.children_count if booking.children_count is not None else booking.no_of_children or 0),
             "lead_traveller": next((t.full_name or f"{t.first_name} {t.last_name}".strip() for t in (booking.travellers or []) if t.is_primary_contact), _traveller_names(booking)),
             "pickup": next((t.pickup_location for t in (booking.travellers or []) if t.pickup_location), ""),
             "booking_status": booking.booking_status,
@@ -407,6 +424,14 @@ def _tourvaa_company_snapshot(inv: Invoice) -> dict:
     return defaults
 
 
+def _agent_invoice_fields(inv: Invoice) -> dict:
+    if inv.recipient_type != "agent" or inv.invoice_type != "agent_reservation_invoice":
+        return {}
+    saved = (inv.document_snapshot or {}).get("booking") or {}
+    keys = ("adult_count", "child_count", "agent_rate", "agent_commission", "commission_estimate", "total_payable")
+    return {key: saved[key] for key in keys if key in saved}
+
+
 def _build_invoice_pdf_data(inv: Invoice, booking: Booking, payment: Payment | None, items: list[dict]) -> dict:
     support_email, website = _support_contact(inv)
     currency, currency_symbol = _currency_metadata(inv)
@@ -460,6 +485,7 @@ def _build_invoice_pdf_data(inv: Invoice, booking: Booking, payment: Payment | N
         "travel_date": snapshot_booking.get("travel_date") or "",
         "adult_count": snapshot_booking.get("adult_count") or 0,
         "child_count": snapshot_booking.get("child_count") or 0,
+        **_agent_invoice_fields(inv),
         "lead_traveller": snapshot_booking.get("lead_traveller") or "",
         "pickup": snapshot_booking.get("pickup") or "",
         "tour_price": snapshot_booking.get("tour_price") or "",
@@ -494,6 +520,7 @@ def _build_invoice_pdf_data(inv: Invoice, booking: Booking, payment: Payment | N
 def serialize_invoice(inv: Invoice, detail: bool = False) -> dict:
     currency, currency_symbol = _currency_metadata(inv)
     data = {"id": inv.id, "invoice_number": inv.invoice_number, "booking_id": inv.booking_id, "booking_code": inv.booking.booking_code if inv.booking else None, "payment_id": inv.payment_id, "customer_id": inv.customer_id, "customer_name": inv.customer.full_name if inv.customer else None, "recipient_type": inv.recipient_type, "invoice_type": inv.invoice_type, "status": inv.status, "currency": currency, "currency_symbol": currency_symbol, "subtotal_amount": money_str(inv.subtotal_amount), "gst_rate": money_str(inv.gst_rate), "gst_amount": money_str(inv.gst_amount), "total_amount": money_str(inv.total_amount), "amount_paid": money_str(inv.amount_paid), "amount_due": money_str(inv.amount_due), "balance_due_date": inv.balance_due_date, "pdf_path": inv.pdf_path, "emailed_at": inv.emailed_at, "created_at": inv.created_at, "updated_at": inv.updated_at}
+    data.update(_agent_invoice_fields(inv))
     if detail:
         data["items"] = [{"id": i.id, "item_type": i.item_type, "description": i.description, "quantity": i.quantity, "unit_price": money_str(i.unit_price), "tax_amount": money_str(i.tax_amount), "total_price": money_str(i.total_price)} for i in inv.items]
     return data

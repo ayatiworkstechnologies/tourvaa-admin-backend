@@ -2003,8 +2003,8 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
         # departure: a request carrying only tour_calendar_id (no explicit
         # start date) must not bypass the blackout list.
         blackout_dates = set()
-        if data.tour_start_date:
-            blackout_dates.add(_parse_dt(data.tour_start_date).date())
+        if data.tour_start_date or (not calendar and data.tour_date):
+            blackout_dates.add(_parse_dt(data.tour_start_date or data.tour_date).date())
         if calendar and calendar.tour_date:
             blackout_dates.add(calendar.tour_date.date())
         if blackout_dates:
@@ -2049,7 +2049,8 @@ def _price_booking(db: Session, data: BookingCreate, lock_calendar: bool = False
     supplier_adult_unit = money(slab.adult_price if slab else (tour.price_start_per_person if tour else 0))
     supplier_child_unit = money(slab.child_price if slab else 0)
     price_source = "SLAB" if slab else "TOUR_BASE"
-    date_override = _resolve_date_price(db, data.tour_id, calendar.tour_date if calendar else data.tour_start_date)
+    departure = calendar.tour_date if calendar else (data.tour_start_date or data.tour_date)
+    date_override = _resolve_date_price(db, data.tour_id, departure)
     if date_override:
         supplier_adult_unit = money(date_override.adult_price)
         supplier_child_unit = money(date_override.child_price)

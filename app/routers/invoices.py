@@ -55,6 +55,7 @@ def sample_pdf(
     addons_total: float = Query(default=0.0),
     discount_total: float = Query(default=0.0),
     tax_amount: float = Query(default=0.0),
+    agent_rate: float = Query(default=10, ge=0, le=100),
     adult_count: int = Query(default=2),
     child_count: int = Query(default=0),
     travel_date: str = Query(default=""),
@@ -199,7 +200,17 @@ def sample_pdf(
         doc_number_label = "Receipt No."
         recipient_heading = "RECEIVED FROM"
 
+    agent_fields = {}
+    if is_agent and is_booking_invoice:
+        from decimal import Decimal
+        from app.utils.money import money, money_str
+
+        total = max(money(0), money(booking_total_str))
+        commission = money(total * Decimal(str(agent_rate)) / 100)
+        agent_fields = {"agent_rate": money_str(agent_rate), "agent_commission": money_str(commission),
+                        "total_payable": money_str(total - commission), "commission_estimate": True}
     data = {
+        **agent_fields,
         "is_agent": is_agent,
         "is_booking_invoice": is_booking_invoice,
         "is_deposit_document": is_deposit_document,

@@ -334,6 +334,7 @@ class ReportStatus(BaseModel):
     party_id: int = Field(gt=0)
     status: Literal["pending", "paid", "partially_paid", "overdue"]
     deposit: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=2)
+    deposit_reference: str | None = Field(default=None, max_length=128)
     deposit_currency: str | None = Field(default=None, pattern="^[A-Z]{3}$")
     reference: str = Field(min_length=1, max_length=128)
 
@@ -435,7 +436,7 @@ def _report_values(db, audience, bookings, currency="USD"):
     if ids and audience in ("agent", "affiliate", "customer"):
         invoices = {item.booking_id: item for item in db.query(Invoice).filter(Invoice.booking_id.in_(ids)).order_by(Invoice.id)}
     now = utcnow()
-    deposits = latest_records(db, "supplier", ids) if audience == "supplier" else {}
+    deposits = latest_records(db, audience, ids) if audience in ("supplier", "agent") else {}
     for b in bookings:
         deposit = Decimal(0)
         settlement = b.supplier_currency or b.currency
@@ -447,6 +448,15 @@ def _report_values(db, audience, bookings, currency="USD"):
             pending = value - paid
         else:
             pending = _report_amount(b, b.amount_pending, b.currency, currency)
+        if audience == "agent":
+            saved = deposits.get(b.id)
+            if saved and saved["party_id"] == b.agent_id and saved.get("deposit"):
+                deposit = _report_amount(b, saved["deposit"], saved["deposit_currency"], currency)
+                # The cumulative deposit may already be included in receipts.
+                # Adjust only this report, preserving credits and closed balances.
+                if deposit > paid:
+                    pending = max(Decimal(0), min(pending - (deposit - paid), value - deposit))
+                    paid = deposit
         source_revenue = b.tourvaa_net_revenue if b.tourvaa_net_revenue is not None else b.tourvaa_gross_revenue
         projected_cost = Decimal(0)
         agent_entry = agent_entries.get(b.id)
@@ -530,7 +540,8 @@ def _report_values(db, audience, bookings, currency="USD"):
                 commission_due = earnings if completed else Decimal(0)
         yield b, capped, dict(amount=value, paid=paid, pending=pending, overdue=overdue,
                       completed_value=value if completed else Decimal(0), partner_earnings=earnings,
-                      supplier_deposit=deposit, supplier_payable=earnings - deposit if audience == "supplier" else Decimal(0),
+                      agent_deposit=deposit if audience == "agent" else Decimal(0),
+                      supplier_deposit=deposit if audience == "supplier" else Decimal(0), supplier_payable=earnings - deposit if audience == "supplier" else Decimal(0),
                       commission_earned=earnings if audience in ("affiliate", "agent") else Decimal(0),
                       commission_paid=commission_paid, commission_outstanding=outstanding,
                       commission_overdue=commission_due, tourvaa_revenue=revenue)
@@ -558,8 +569,11 @@ def _audience_rows(db, audience: str, entity_id: int | None, params: dict, actor
             "phone": getattr(contact, "mobile_number", None) or getattr(contact, "phone", None),
             "status": "blocked" if getattr(item, "is_blocked", False) else item.status,
             "approval_status": getattr(item, "approval_status", None) or ("verified" if getattr(item, "email_verified", False) else "unverified"),
+            **({"commission_percentage": _money(item.discount_value) if item.discount_type == "percentage" else None}
+               if audience == "agent" else {"commission_percentage": _money(item.commission_percentage)}
+               if audience == "affiliate" else {}),
             "joined_at": item.created_at, "bookings": 0, "completed_bookings": 0,
-            **dict.fromkeys(("amount", "paid", "pending", "overdue", "completed_value", "partner_earnings",
+            **dict.fromkeys(("amount", "paid", "pending", "overdue", "completed_value", "partner_earnings", "agent_deposit",
                             "supplier_deposit", "supplier_payable", "commission_earned", "commission_paid", "commission_outstanding",
                             "commission_overdue", "tourvaa_revenue"), Decimal(0)),
         }
@@ -717,6 +731,8 @@ def audience_report_detail(
             "commission_capped": capped,
             "booking_value": money_str(booking_value), "paid": money_str(paid),
             "pending": money_str(pending), "partner_earnings": money_str(partner_earnings),
+            **({"agent_deposit": money_str(values["agent_deposit"]), "deposit_currency": booking.currency}
+               if audience == "agent" else {}),
             **({"supplier_payable": money_str(values["supplier_payable"]),
                 "supplier_deposit": money_str(values["supplier_deposit"]),
                 "deposit_currency": deposit_currencies.get(booking.id) or booking.supplier_currency or booking.currency} if audience == "supplier" else {}),
@@ -766,7 +782,7 @@ def audience_report_export(
         columns = [(label, key) for label, key in columns if key not in ("approval_status", "joined_at")]
         payer = "agent" if audience == "agent" else "customer"
         columns += [(f"Paid by {payer} (USD)", "paid"), ("Overdue (USD)", "overdue"),
-                    ("Commission earned (USD)", "commission_earned"), ("Commission overdue (USD)", "commission_overdue")]
+                    ("Commission earned (USD)", "commission_earned"), ("Outstanding payment (USD)", "commission_overdue")]
     elif audience == "customer":
         columns = [(label, key) for label, key in columns if key not in ("approval_status", "joined_at", "code")]
         columns += [("Paid (USD)", "paid"), ("Pending (USD)", "pending"), ("Overdue (USD)", "overdue")]

@@ -476,6 +476,7 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
     db.add(AppSetting(key="invoice_brand_tagline", value="Test brand tagline", label="Tagline"))
     row = booking(db, status="supplier_accepted" if method == "pay_later" else "confirmed")
     row.agent_payment_method = method
+    row.adults_count, row.children_count = 2, 1
     row.booking_code = "TVAA-3"
     owner = SimpleNamespace(id=20, role=SimpleNamespace(slug="agent"))
     for module in (confirmation_receipts, invoices):
@@ -492,6 +493,10 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
         else:
             issued = invoices.generate_invoice(db, InvoiceGenerateRequest(booking_id=row.id), ADMIN)
             bookings._email_agent_booking_status(db, row, "Booking Confirmed", "")
+        assert issued["adult_count"] == 2 and issued["child_count"] == 1
+        assert issued["agent_commission"] == "113.91"
+        assert issued["total_payable"] == "1025.22"
+        assert issued["amount_due"] == "1139.13"
         assert render.call_args.args[1]["is_booking_invoice"]
         assert render.call_args.args[1]["is_agent"]
     db.add(Invoice(booking_id=row.id, invoice_type="payment_receipt", recipient_type="agent"))
@@ -503,11 +508,33 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
     assert bookings._confirmation_receipt_attachment(db, row) == [(filename, path.read_bytes(), "pdf")]
     assert mail.call_args.kwargs["attachments"] == [(filename, path.read_bytes(), "pdf")]
     assert b"BOOKING INVOICE" in path.read_bytes()
+    for printed in (b"Total: 3", b"Adults: 2", b"Children: 1", b"agent commission", b"USD 113.91",
+                    b"TOTAL PAYABLE AFTER COMMISSION", b"USD 1,025.22"):
+        assert printed in path.read_bytes()
     assert b"Test brand tagline" in path.read_bytes()
     assert b"1 0 0 rg" in path.read_bytes()
     assert path.read_bytes().startswith(b"%PDF-") and path.stat().st_size > 1000
     path.unlink()
-    assert confirmation_receipts.download_agent_confirmation(db, row.id, owner)[0].is_file()
+    row.agent_commission_percentage = Decimal("5")
+    row.children_count = 0
+    restored = confirmation_receipts.download_agent_confirmation(db, row.id, owner)[0].read_bytes()
+    assert b"USD 113.91" in restored and b"Children: 1" in restored
+
+
+def test_agent_invoice_uses_booking_currency_for_partial_payment(db):
+    from app.services.invoices import _agent_invoice_summary
+
+    row = booking(db, total="100", base="200", currency="NZD")
+    row.amount_paid = Decimal("30")
+    row.amount_pending = Decimal("70")
+    summary = _agent_invoice_summary(db, row)
+    assert summary["agent_commission"] == "3.00"
+    assert summary["total_payable"] == "97.00"
+    assert not summary["commission_estimate"]
+    assert row.amount_pending == Decimal("70")
+    row.booking_source = "customer"
+    assert _agent_invoice_summary(db, row) == {}
+
 
 
 def test_agent_confirmation_reused_and_restricted(db, tmp_path):
@@ -1159,3 +1186,44 @@ def test_affiliate_payout_rejects_mixed_currency_and_reserved_conversion(db):
         affiliate_tracking.create_payout(db, data, ADMIN)
     assert held.value.status_code == 409
     assert not db.query(AffiliateWalletTransaction).count()
+
+
+def test_agent_deposit_reconciles_without_changing_receipts_or_earnings(db):
+    row = booking(db, "confirmed", "100", "200", "NZD")
+    row.amount_paid, row.amount_pending = Decimal(30), Decimal(70)
+    db.flush()
+    note = reports.ReportStatus(audience="agent", party_id=1, status="partially_paid",
+                                deposit="40", deposit_currency="USD", reference="AG-40", deposit_reference=" Transfer 40 ")
+    for changes in ({"deposit": Decimal(101)}, {"deposit_currency": "NZD"}, {"party_id": 2}):
+        with pytest.raises(HTTPException):
+            reports.update_report_status(row.id, note.model_copy(update=changes), None, db, ADMIN)
+    for deposit, paid, pending in [(40, "80.00", "120.00"), (20, "60.00", "140.00"), (0, "60.00", "140.00")]:
+        reports.update_report_status(row.id, note.model_copy(update={"deposit": Decimal(deposit)}), None, db, ADMIN)
+        report = reports.audience_report_detail("agent", 1, PERIOD, db, ADMIN, "NZD")["data"]
+        line = report["bookings"][0]
+        assert line["recorded_payment"].get("deposit_reference") == ("Transfer 40" if deposit else None)
+        assert line["deposit_currency"] == "USD"
+        assert line["agent_deposit"] == f"{deposit * 2:.2f}"
+        assert report["identity"]["commission_percentage"] == "10.00"
+        for item in (report["identity"], report["summary"], line):
+            assert (item["paid"], item["pending"]) == (paid, pending)
+        assert (row.amount_paid, row.amount_pending) == (30, 70)
+        assert line["partner_earnings"] == "6.00"
+
+
+def test_departure_rate_is_identical_for_date_and_start_date(db):
+    from app.models.tours import TourDatePrice
+    from app.schemas.bookings import BookingCreate
+
+    from app.models.cms import Tour
+
+    db.add(Tour(id=1, title="Departure", slug="departure", status="published", price_start_per_person=1000))
+    rate = TourDatePrice(tour_id=1, price_date=datetime(2027, 6, 4).date(), adult_price=1140)
+    db.add(rate)
+    db.flush()
+    for field in ("tour_date", "tour_start_date"):
+        details = {}
+        data = BookingCreate(tour_id=1, no_of_adults=2, **{field: "2027-06-04"})
+        bookings._price_booking(db, data, pricing_details=details)
+        assert details["date_price_id"] == rate.id
+        assert details["supplier_base_amount"] == Decimal("2280.00")

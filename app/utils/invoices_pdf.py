@@ -53,6 +53,17 @@ def _money(inv: dict, value) -> str:
     return f"{curr} {amount:,.2f}".strip()
 
 
+def _passengers(inv: dict) -> str:
+    adults = int(inv.get("adult_count") or 0)
+    children = int(inv.get("child_count") or 0)
+    return f"Total: {adults + children} | Adults: {adults} | Children: {children}"
+
+
+def _commission_label(inv: dict) -> str:
+    label = "Estimated agent commission" if inv.get("commission_estimate") else "Agent commission"
+    return f"{label} ({inv['agent_rate']}%)" if inv.get("agent_rate") is not None else label
+
+
 def _plain_text_pdf(path: Path, data: dict) -> None:
     """Write a readable, standards-valid plain text PDF if ReportLab is unavailable."""
     inv = data
@@ -101,6 +112,7 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         f"Booking Reference: {inv.get('booking_code', '-')}",
         f"Tour:              {inv.get('tour_name', '-')}",
         f"Travel Date:       {inv.get('travel_date', '-')}",
+        f"Passengers:        {_passengers(inv)}" if inv.get("is_agent") and inv.get("is_booking_invoice") else
         f"Travellers:        {inv.get('adult_count', 0)} adults, {inv.get('child_count', 0)} children",
     ]
     if confirmation:
@@ -125,6 +137,9 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         lines.append(f"{desc:<40} {qty:<10} {amt:>12}")
     booking_total = inv.get("booking_total") or inv.get("total_amount") or 0
     lines.append(f"{'TOTAL BOOKING AMOUNT':<50} {_money(inv, booking_total):>12}")
+    if inv.get("is_agent") and inv.get("total_payable") is not None:
+        lines.append(f"{_commission_label(inv):<40} -{_money(inv, inv['agent_commission'])}")
+        lines.append(f"{'TOTAL PAYABLE AFTER COMMISSION':<40} {_money(inv, inv['total_payable'])}")
 
     lines += [
         "",
@@ -135,7 +150,8 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
     paid_to_date = inv.get("cumulative_paid") if inv.get("cumulative_paid") is not None else inv.get("amount_paid")
     amount_due = inv.get("amount_due") or 0
     lines.append(f"{'Amount paid to date:':<40} {_money(inv, paid_to_date):>22}")
-    lines.append(f"{'BALANCE DUE:':<40} {_money(inv, amount_due):>22}")
+    balance_label = "BOOKING BALANCE BEFORE COMMISSION" if inv.get("total_payable") is not None else "BALANCE DUE:"
+    lines.append(f"{balance_label:<40} {_money(inv, amount_due):>22}")
     try:
         due_val = float(amount_due)
     except Exception:
@@ -519,13 +535,13 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         Paragraph("Booking Reference", th_style),
         Paragraph("Tour", th_style),
         Paragraph("Travel Date", th_style),
-        Paragraph("Travellers", th_style),
+        Paragraph("Passengers" if agent_invoice else "Travellers", th_style),
     ]
     booking_values = [
         Paragraph(escape(str(inv.get("booking_code") or "-")), body_style),
         Paragraph(escape(str(inv.get("tour_name") or "-")), body_style),
         Paragraph(escape(str(inv.get("travel_date") or "-")), body_style),
-        Paragraph(escape(travellers_text), body_style),
+        Paragraph(_passengers(inv).replace(" | ", "<br/>") if agent_invoice else escape(travellers_text), body_style),
     ]
     booking_table = Table([booking_headers, booking_values], colWidths=[4.2 * cm, 6.0 * cm, 3.8 * cm, 4.2 * cm])
     booking_table.setStyle(TableStyle([
@@ -620,6 +636,13 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         Paragraph(f"<b>{_money(inv, booking_total_val)}</b>", ParagraphStyle("tot_val", parent=td_right_style, fontName="Helvetica-Bold", textColor=header_color)),
     ]
     price_rows.append(total_booking_row)
+    if agent_invoice and inv.get("total_payable") is not None:
+        price_rows.extend([
+            [Paragraph(_commission_label(inv), body_style), "",
+             Paragraph("-" + _money(inv, inv["agent_commission"]), td_right_style)],
+            [Paragraph("TOTAL PAYABLE AFTER COMMISSION", body_bold_style), "",
+             Paragraph(f"<b>{_money(inv, inv['total_payable'])}</b>", td_right_style)],
+        ])
 
     price_table = Table(price_rows, colWidths=[10.4 * cm, 4.0 * cm, 3.8 * cm])
     price_table.setStyle(TableStyle([
@@ -653,6 +676,8 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
 
     if is_booking_invoice or confirmation:
         balance_label = "OUTSTANDING BALANCE" if confirmation else "BALANCE DUE"
+        if agent_invoice and inv.get("total_payable") is not None:
+            balance_label = "BOOKING BALANCE BEFORE COMMISSION"
         summary_table_rows = [
             [Paragraph("Payment line", th_style), Paragraph("Amount / date", th_right_style)],
             [Paragraph("Amount paid to date", body_style), Paragraph(_money(inv, paid_to_date), td_right_style)],
@@ -798,6 +823,16 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         p_st = escape(str(inv.get("payment_status") or "Deposit Received").replace("_", " ").title())
         status_line = f"<b>Booking status:</b> {b_st} &nbsp;|&nbsp; <b>Payment status:</b> {p_st}"
 
+    if agent_invoice and inv.get("total_payable") is not None:
+        summary_note = (
+            "Total payable is the booking price less agent commission, before any payments. "
+            "The booking balance tracks payments separately."
+        )
+        if balance_due_val > 0:
+            summary_note += f" Payment is due by {due_date_str}."
+        else:
+            status_line = "<b>Booking status:</b> Booking Confirmed &nbsp;|&nbsp; <b>Payment status:</b> Paid in Full"
+        summary_note += " Any consequences of late or non-payment are subject to the applicable Tourvaa terms and booking conditions."
     if summary_note:
         story.append(Paragraph(summary_note, body_style))
         story.append(Spacer(1, 0.08 * cm))
