@@ -51,10 +51,12 @@ def sample_pdf(
     recipient_address: str = Query(default=""),
     recipient_email: str = Query(default=""),
     recipient_phone: str = Query(default=""),
-    tour_price: float = Query(default=0.0),
+    tour_price: float | None = Query(default=None, ge=0),
     addons_total: float = Query(default=0.0),
     discount_total: float = Query(default=0.0),
     tax_amount: float = Query(default=0.0),
+    adult_unit_price: float | None = Query(default=None, ge=0),
+    child_unit_price: float | None = Query(default=None, ge=0),
     agent_rate: float = Query(default=10, ge=0, le=100),
     adult_count: int = Query(default=2),
     child_count: int = Query(default=0),
@@ -117,10 +119,16 @@ def sample_pdf(
         rec_email = recipient_email.strip() or "david.miller@example.com"
         rec_phone = recipient_phone.strip() or "+61 412 345 678"
 
-    t_price_val = tour_price if tour_price > 0 else 1450.0
-    addons_val = addons_total if addons_total > 0 else (180.0 if tour_price == 0 else 0.0)
-    disc_val = discount_total if discount_total > 0 else (65.0 if tour_price == 0 else 0.0)
-    tax_val = tax_amount if tax_amount > 0 else (156.5 if tour_price == 0 else 0.0)
+    default_sample = tour_price is None and adult_unit_price is None and child_unit_price is None
+    if is_agent and is_booking_invoice and tour_price is None:
+        if default_sample:
+            adult_unit_price, child_unit_price = 725.0, 350.0
+        t_price_val = (adult_unit_price or 0) * adult_count + (child_unit_price or 0) * child_count
+    else:
+        t_price_val = tour_price if tour_price is not None else 1450.0
+    addons_val = addons_total if addons_total > 0 else (180.0 if default_sample else 0.0)
+    disc_val = discount_total if discount_total > 0 else (65.0 if default_sample else 0.0)
+    tax_val = tax_amount if tax_amount > 0 else (156.5 if default_sample else 0.0)
     total_calc = t_price_val + addons_val - disc_val
 
     tot_travellers = adult_count + child_count
@@ -207,7 +215,8 @@ def sample_pdf(
 
         total = max(money(0), money(booking_total_str))
         commission = money(total * Decimal(str(agent_rate)) / 100)
-        agent_fields = {"agent_rate": money_str(agent_rate), "agent_commission": money_str(commission),
+        agent_fields = {"adult_unit_price": adult_unit_price, "child_unit_price": child_unit_price,
+                        "agent_rate": money_str(agent_rate), "agent_commission": money_str(commission),
                         "total_payable": money_str(total - commission), "commission_estimate": True}
     data = {
         **agent_fields,

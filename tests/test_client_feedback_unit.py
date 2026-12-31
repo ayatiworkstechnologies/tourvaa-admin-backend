@@ -477,6 +477,7 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
     row = booking(db, status="supplier_accepted" if method == "pay_later" else "confirmed")
     row.agent_payment_method = method
     row.adults_count, row.children_count = 2, 1
+    row.adult_unit_price, row.child_unit_price = Decimal("450.00"), Decimal("239.13")
     row.booking_code = "TVAA-3"
     owner = SimpleNamespace(id=20, role=SimpleNamespace(slug="agent"))
     for module in (confirmation_receipts, invoices):
@@ -508,7 +509,8 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
     assert bookings._confirmation_receipt_attachment(db, row) == [(filename, path.read_bytes(), "pdf")]
     assert mail.call_args.kwargs["attachments"] == [(filename, path.read_bytes(), "pdf")]
     assert b"BOOKING INVOICE" in path.read_bytes()
-    for printed in (b"Total: 3", b"Adults: 2", b"Children: 1", b"agent commission", b"USD 113.91",
+    for printed in (b"Adult price", b"USD 450.00 each", b"USD 900.00", b"Child price", b"USD 239.13 each",
+                    b"Total: 3", b"Adults: 2", b"Children: 1", b"agent commission", b"USD 113.91",
                     b"TOTAL PAYABLE AFTER COMMISSION", b"USD 1,025.22"):
         assert printed in path.read_bytes()
     assert b"Test brand tagline" in path.read_bytes()
@@ -517,7 +519,9 @@ def test_reserve_confirmation_matches_issued_invoice(db, tmp_path, monkeypatch, 
     path.unlink()
     row.agent_commission_percentage = Decimal("5")
     row.children_count = 0
+    row.adult_unit_price = Decimal("999")
     restored = confirmation_receipts.download_agent_confirmation(db, row.id, owner)[0].read_bytes()
+    assert b"USD 450.00 each" in restored and b"USD 239.13 each" in restored
     assert b"USD 113.91" in restored and b"Children: 1" in restored
 
 

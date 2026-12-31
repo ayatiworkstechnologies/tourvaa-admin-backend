@@ -231,6 +231,8 @@ def _agent_invoice_summary(db: Session, booking: Booking) -> dict:
     # Use the portal's booking-currency settlement, never the supplier ledger currency.
     net = money(summary["agent_price_after_commission"])
     return {
+        "adult_unit_price": money_str(booking.adult_unit_price) if booking.adult_unit_price is not None else None,
+        "child_unit_price": money_str(booking.child_unit_price) if booking.child_unit_price is not None else None,
         "agent_commission": money_str(money(summary["total_booking_amount"]) - net),
         "agent_rate": summary["commission_percentage"] if booking.agent_commission_percentage is not None else None,
         "commission_estimate": summary["commission_estimate"],
@@ -428,7 +430,7 @@ def _agent_invoice_fields(inv: Invoice) -> dict:
     if inv.recipient_type != "agent" or inv.invoice_type != "agent_reservation_invoice":
         return {}
     saved = (inv.document_snapshot or {}).get("booking") or {}
-    keys = ("adult_count", "child_count", "agent_rate", "agent_commission", "commission_estimate", "total_payable")
+    keys = ("adult_count", "child_count", "adult_unit_price", "child_unit_price", "agent_rate", "agent_commission", "commission_estimate", "total_payable")
     return {key: saved[key] for key in keys if key in saved}
 
 

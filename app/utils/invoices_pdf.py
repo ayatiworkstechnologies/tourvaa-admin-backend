@@ -59,6 +59,20 @@ def _passengers(inv: dict) -> str:
     return f"Total: {adults + children} | Adults: {adults} | Children: {children}"
 
 
+def _passenger_prices(inv: dict):
+    """Show the saved checkout rates as a breakdown, not additional charges."""
+    if not (inv.get("is_agent") and inv.get("is_booking_invoice")):
+        return
+    from app.utils.money import money
+
+    for key in ("adult", "child"):
+        count = int(inv.get(f"{key}_count") or 0)
+        rate = inv.get(f"{key}_unit_price")
+        if count > 0 and rate is not None:
+            unit = money(rate)
+            yield f"{key.title()} price ({_money(inv, unit)} each)", str(count), _money(inv, unit * count)
+
+
 def _commission_label(inv: dict) -> str:
     label = "Estimated agent commission" if inv.get("commission_estimate") else "Agent commission"
     return f"{label} ({inv['agent_rate']}%)" if inv.get("agent_rate") is not None else label
@@ -130,6 +144,8 @@ def _plain_text_pdf(path: Path, data: dict) -> None:
         f"{'PRICE SUMMARY - Description':<40} {'Qty':<10} {'Amount':>12}",
         "-" * 64,
     ]
+    for desc, qty, amt in _passenger_prices(inv):
+        lines.append(f"{desc:<40} {qty:<10} {amt:>12}")
     for item in inv.get("items", []):
         desc = str(item.get("description", ""))[:38]
         qty = str(item.get("quantity", ""))[:9]
@@ -589,6 +605,9 @@ def _reportlab_pdf(path: Path, data: dict) -> None:
         Paragraph("Amount", th_right_style),
     ]
     price_rows = [price_headers]
+    for desc, qty, amt in _passenger_prices(inv):
+        price_rows.append([Paragraph(escape(desc), body_style), Paragraph(qty, body_style),
+                           Paragraph(escape(amt), td_right_style)])
 
     # Render items
     items = inv.get("items") or []
